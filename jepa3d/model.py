@@ -55,7 +55,8 @@ end-of-text embedding plus a learned offset, with the position id after the ques
 Its output is taken off before the mean over the question tokens (that mean -> pred_proj stays the
 prediction of the answer sentence) and goes through a projection of its own: forward() returns it
 as "pred_short" (B, D), the prediction of the short answer; predict_embedding() leaves it in
-self.answer_output.
+self.answer_output. It can be combined with slots.mode: pointer (objptr_ans_v1): the answer token then
+follows the placeholders and is not part of the mean either.
 
 Config (YAML) layout matches fusion_gv's, with
     fusion:  x_encoder_type: 3drae, x_encoder_output_dim: 768
@@ -179,13 +180,15 @@ class ThreeDRAEJEPA(FusionGVJEPA):
         self.answer_output = None
         self._answer_hidden = None
         if (answer_cfg or {}).get("enabled"):
-            if self.uses_slots:
-                raise ValueError("answer_token and slots cannot be combined")
+            if self.uses_slots and self.pointers is None:
+                raise ValueError("answer_token can be combined with slots.mode: pointer only")
             width = self.pred_proj.in_features
             self.answer_delta = torch.nn.Parameter(torch.zeros(width))
             self.answer_proj = torch.nn.Linear(width, self.pred_proj.out_features)
+            # with object placeholders the input is [scene, question, placeholders, answer token]: the
+            # placeholders' hook appends first, and the answer token must be taken off first
             self.predictor.register_forward_pre_hook(self._append_answer, with_kwargs=True)
-            self.predictor.register_forward_hook(self._remove_answer, with_kwargs=True)
+            self.predictor.register_forward_hook(self._remove_answer, with_kwargs=True, prepend=True)
 
     def _append_answer(self, _module, args, kwargs):
         """Forward pre-hook on the predictor: x (B, S + L, h) gets the answer token appended."""
@@ -354,7 +357,8 @@ class ThreeDRAEJEPA(FusionGVJEPA):
             return
         rows, column, count = self._layout
         hidden = out[0] if isinstance(out, tuple) else out
-        self._taps[layer] = hidden[:, -count:][rows, column]
+        end = hidden.shape[1] - (self.answer_proj is not None)   # inside the predictor the answer token is last
+        self._taps[layer] = hidden[:, end - count:end][rows, column]
 
     def _pool_pointers(self, _module, args):
         """Forward pre-hook on pred_proj: the mean over the question tokens becomes the mean over the
