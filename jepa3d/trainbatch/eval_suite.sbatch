@@ -24,6 +24,8 @@
 #   MODE=eval   RUN=<experiment> (its config jepa3d/configs/<RUN>.yaml, experiments/<RUN>/ckpt/final.pt)
 #               -> experiments/eval_suite/results/<RUN>.json; LIMIT=<n>: first n rows of each set (smoke)
 #       sbatch --job-name=suite_hardneg_v1 --export=ALL,MODE=eval,RUN=hardneg_v1 jepa3d/trainbatch/eval_suite.sbatch
+#   MODE=summary  all results/<RUN>.json -> results/summary.json (tables for the report; CPU, a minute)
+#       sbatch --gres=gpu:0 --cpus-per-task=2 --mem=16G --job-name=suite_summary --export=ALL,MODE=summary jepa3d/trainbatch/eval_suite.sbatch
 
 set -euo pipefail
 MODE=${MODE:-eval}
@@ -65,6 +67,9 @@ eval)
     $PY jepa3d/tools/eval_suite.py --config "jepa3d/configs/$RUN.yaml" --checkpoint "experiments/$RUN/ckpt/final.pt" \
         --manifests $(for set in ${ONLY:-$SETS}; do echo "$EXP/data/$set.jsonl"; done) \
         --output "$EXP/results/$RUN${LIMIT:+_limit$LIMIT}.json" ${LIMIT:+--limit "$LIMIT"}
+    ;;
+summary)
+    $PY jepa3d/tools/summarize_eval_suite.py --results "$EXP/results" --data "$EXP/data" --output "$EXP/results/summary.json"
     ;;
 *)
     echo "unknown MODE=$MODE" >&2
