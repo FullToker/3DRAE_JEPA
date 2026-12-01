@@ -46,9 +46,29 @@ SLOT_MODES = ("slots_swapped", "slots_none", "all_shuffled")
 ORACLE_MODES = ("slots_permuted", "slots_flipped")
 
 
+# Only for models with object pointers (jepa3d/pointer.py), never part of training:
+#   mirrored       every image flipped left-right with its camera; left and right swap, nothing else changes,
+#                  so a model that reads the side from the scene must now get left / right questions wrong
+EXTRA_MODES = ("mirrored",)
+
+
 def modes_of(model) -> tuple:
     oracle = getattr(model, "oracle_tokens", None) is not None
-    return MODES + (SLOT_MODES if model.uses_slots else ()) + (ORACLE_MODES if oracle else ())
+    return (MODES + (SLOT_MODES if model.uses_slots else ())
+            + (EXTRA_MODES if getattr(model, "pointers", None) is not None else ())
+            + (ORACLE_MODES if oracle else ()))
+
+
+def mirror(images, cams):
+    """images (B, V, 3, H, W), cams (B, V, 25) [K | w2c] -> the scene seen in a mirror (x -> -x)."""
+    width = images.shape[-1]
+    cams = cams.clone()
+    real = cams[..., 0] > 0                                   # padded views have K = 0
+    cams[..., 2] = torch.where(real, width - cams[..., 2], cams[..., 2])
+    w2c = cams[..., 9:].unflatten(-1, (4, 4))
+    flip = torch.diag(torch.tensor([-1.0, 1.0, 1.0, 1.0], device=cams.device, dtype=cams.dtype))
+    cams[..., 9:] = (flip @ w2c @ flip).flatten(-2)
+    return images.flip(-1), cams
 
 
 def set_mode(model, mode: str) -> None:
@@ -56,6 +76,8 @@ def set_mode(model, mode: str) -> None:
     original = type(model)._pool_visual
 
     def pool(images, cams, batch_size):
+        if mode == "mirrored":
+            images, cams = mirror(images, cams)
         tokens, frames = original(model, images, cams, batch_size)
         if mode in ("shuffled", "all_shuffled"):
             tokens = tokens.roll(1, 0)
@@ -113,13 +135,17 @@ def val_loss(model, loader, device, temperature: float) -> dict:
     return {k: sum(v) / len(v) for k, v in sorted(stats.items())}
 
 
-def accuracy(model, loader, device) -> dict:
+def accuracy(model, loader, device, answer_token: bool = False) -> dict:
+    """answer_token: score the output of the model's answer token (jepa3d/answer.py) instead of the
+    mean over the question tokens."""
     stats = defaultdict(lambda: [0, 0])
     for batch in loader:
         images = batch["images_vggt"].to(device, non_blocking=True)
         cams = batch["images_jepa"].to(device, non_blocking=True)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             pred = model.predict_embedding(images, cams, batch["query"], slots=slots_of(model, batch))
+        if answer_token:
+            pred = model.answer_output
         candidates = [_candidates(row) for row in batch["rows"]]
         scores = _score_candidate_batch(model, pred, candidates, device, include_scores=False)
         for row, cands, score in zip(batch["rows"], candidates, scores):

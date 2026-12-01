@@ -28,6 +28,8 @@
 #           --export=ALL,MODE=train,ARM=a,NUM_GPUS=3 jepa3d/trainbatch/e1_oracle.sbatch
 #       arm D (arm B + direction classification head, 1 GPU):
 #       sbatch --job-name=e1_d --export=ALL,MODE=train,ARM=d jepa3d/trainbatch/e1_oracle.sbatch
+#       arm E (arm B + answer token with the short answer, no class head, 1 GPU):
+#       sbatch --job-name=e1_e --export=ALL,MODE=train,ARM=e jepa3d/trainbatch/e1_oracle.sbatch
 #   MODE=eval     eval only
 #   MODE=probe    jepa3d/tools/oracle_probe.py: a small MLP on the positions arm B is handed (minutes)
 #       sbatch --job-name=e1_probe --export=ALL,MODE=probe jepa3d/trainbatch/e1_oracle.sbatch
