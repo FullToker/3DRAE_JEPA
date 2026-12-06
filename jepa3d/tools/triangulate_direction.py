@@ -317,11 +317,10 @@ def main() -> None:
                                "group": group, "options": options, "target": answer, "sources": {}}
 
                         def solve(source, scores_of, use=None, share=None, top=None, depth=False):
-                            found = [locate(scores_of[int(first[b]) + s][:views * cells], rays, cam, views, share,
-                                            None if use is None else use[i], top) for i, s in enumerate(roles)]
+                            found = [locate(scores_of[int(first[b]) + s][:views * cells], rays, cam, views,
+                                            1.0 if depth else share, None if use is None else use[i], top)
+                                     for i, s in enumerate(roles)]
                             if depth:   # the best ray with the true depth: the point of the ray nearest to the true centre
-                                found = [locate(scores_of[int(first[b]) + s][:views * cells], rays, cam, views, 1.0)
-                                         for s in roles]
                                 for f, k in zip(found, known):
                                     d, c = f["ray"][:3], f["centre"]
                                     f["point"] = c + ((k[0].to(c) - c) @ d) * d
