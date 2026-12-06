@@ -11,6 +11,7 @@ name of the question. Here that is all that is taken from the model. For a direc
        it is rejected if the rays are nearly parallel or it lies behind a camera. One ray only: no
        position; the point is put on the ray at the depth of the question's other objects (marked
        "partial": such a question is not a clean test)
+       "<scores>@top2 / top3": the two / three views with the highest best cell instead, always triangulated
     3. the answer follows from the three positions with the benchmark's rule (azimuth of C seen from
        A when facing B; left / right, + back, or quadrants)
 
@@ -19,7 +20,8 @@ So the number says how far the present grounding goes if the relation were compu
 Sources ("<scores>@<share>"): scores "init" (dino.txt's untrained match, what the placeholder starts
 from) or "l<k>" (the pointing head after predictor layer k). On rows with true object centres
 (holdout; jepa3d/ground.py) also "true" (the rule on the true centres: the ceiling, and a check of the
-rule) and "l<k>@gtviews" (the views that really show the object, the model's best cell in each).
+rule), "l<k>@gtviews" (the views that really show the object, the model's best cell in each) and
+"l<k>@gtdepth" (the model's single best ray with the true depth along it: pointing + a perfect depth).
 
 Rows: VSI-Bench rows of type object_rel_direction_* ("candidates") and VSI-590K rows of type
 relative_direction_object ("options", "target_short"); all other rows of a manifest are skipped.
@@ -49,6 +51,7 @@ import numpy as np
 import torch
 
 SHARES = (0.1, 0.3, 0.5)
+TOPS = (2, 3)
 INIT_TAU = 0.2            # jepa3d.pointer.ObjectPointers: temperature of the untrained weights at the start
 MIN_SPREAD = 5e-4         # smallest eigenvalue of the rays' normal matrix / weight: about 2.5 degrees between two rays
 BENCH = re.compile(r"standing by the (.+?) and facing the (.+?), is the (.+?) to ")
@@ -148,11 +151,16 @@ def kept_views(scores: torch.Tensor, views: int, share: float):
     return cells, per_view[keep]
 
 
-def locate(scores, rays, centres, views: int, share=None, use=None):
+def locate(scores, rays, centres, views: int, share=None, use=None, top=None):
     """One name -> {"point" (3,) or None, "ray" (6,) and "centre" (3,) of the best kept view, "views" kept}.
-    use: views to take instead of those chosen by `share` (the views that really show the object)."""
+    use: views to take instead of those chosen by `share` (the views that really show the object);
+    top: the `top` views with the highest best cell instead (always two or more rays)."""
     cells_per_view = scores.shape[0] // views
-    if use is not None:
+    if top is not None:
+        best, cell = scores.view(views, -1).max(-1)
+        keep = best.topk(min(top, views)).indices
+        cells, weights = cell[keep] + keep * cells_per_view, torch.ones(len(keep), device=scores.device)
+    elif use is not None:
         keep = torch.tensor(sorted(set(use)), device=scores.device, dtype=torch.long)
         mass = scores.softmax(-1).view(views, -1)[keep]
         cells, weights = mass.argmax(-1) + keep * cells_per_view, torch.ones(len(keep), device=scores.device)
@@ -254,8 +262,9 @@ def main() -> None:
     model.keep_pointer_scores = True
     set_mode(model, "real")
     layers = list(model.pointers.layers)
-    sources = [f"{key}@{share}" for key in ["init"] + [f"l{k}" for k in layers] for share in SHARES]
-    extra = ["true"] + [f"l{k}@gtviews" for k in layers]
+    sources = [f"{key}@{pick}" for key in ["init"] + [f"l{k}" for k in layers]
+               for pick in list(SHARES) + [f"top{t}" for t in TOPS]]
+    extra = ["true"] + [f"l{k}@{pick}" for k in layers for pick in ("gtviews", "gtdepth")]
 
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -307,9 +316,15 @@ def main() -> None:
                         rec = {"id": row.get("id"), "subset": row.get("subset"), "scene": row.get("scene"),
                                "group": group, "options": options, "target": answer, "sources": {}}
 
-                        def solve(source, scores_of, use=None, share=None):
+                        def solve(source, scores_of, use=None, share=None, top=None, depth=False):
                             found = [locate(scores_of[int(first[b]) + s][:views * cells], rays, cam, views, share,
-                                            None if use is None else use[i]) for i, s in enumerate(roles)]
+                                            None if use is None else use[i], top) for i, s in enumerate(roles)]
+                            if depth:   # the best ray with the true depth: the point of the ray nearest to the true centre
+                                found = [locate(scores_of[int(first[b]) + s][:views * cells], rays, cam, views, 1.0)
+                                         for s in roles]
+                                for f, k in zip(found, known):
+                                    d, c = f["ray"][:3], f["centre"]
+                                    f["point"] = c + ((k[0].to(c) - c) @ d) * d
                             where, count = positions(found)
                             if where is None:
                                 return
@@ -338,6 +353,10 @@ def main() -> None:
                             label = key if key == "init" else f"l{key}"
                             for share in SHARES:
                                 solve(f"{label}@{share}", table, share=share)
+                            for top in TOPS:
+                                solve(f"{label}@top{top}", table, top=top)
+                            if key != "init" and all(k is not None for k in known):
+                                solve(f"{label}@gtdepth", table, depth=True)
                             if key != "init" and all(k is not None and k[2] for k in known):
                                 solve(f"{label}@gtviews", table, use=[[v for v in k[2] if v < views] for k in known])
                         if all(k is not None for k in known):
@@ -345,13 +364,19 @@ def main() -> None:
                             rec["sources"]["true"] = {"answer": direction_answer(options, angle), "angle": round(angle, 1),
                                                       "triangulated": 3, "names": []}
                         rec["scale"] = scale
+                        rec["visible_views"] = [None if k is None else len([v for v in k[2] if v < views]) for k in known]
                         records.append(rec)
         with open(output.with_name(f"{output.name}.{name}.jsonl"), "w") as f:
             for rec in records:
                 f.write(json.dumps(rec) + "\n")
         subset.unlink()
         summary = summarize(records, sources + extra)
-        results["sets"][name] = {"direction_rows": total, "unparsed": unparsed, "questions": len(records), **summary}
+        seen = [n for rec in records for n in rec["visible_views"] if n is not None]
+        visible = {"names": len(seen), **{f"in_{k}_views": round(float(np.mean([min(n, 3) == k for n in seen])), 4)
+                                          for k in (0, 1, 2, 3)}} if seen else None   # in_3_views: three or more
+        print(name, "labelled names by the number of views that show them", visible, flush=True)
+        results["sets"][name] = {"direction_rows": total, "unparsed": unparsed, "questions": len(records),
+                                 "visible_views": visible, **summary}
         for group, by in summary["acc"].items():
             for source, cell in by.items():
                 print(name, group, source, cell, flush=True)
