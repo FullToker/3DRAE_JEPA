@@ -121,6 +121,8 @@ class ThreeDRAEJEPA(FusionGVJEPA):
         self._layout = None    # (row, column, count) of the object tokens of the forward in progress
         self.pointers = None
         self.pointer_metrics = None
+        self.pointer_scores = None        # predict_embedding with keep_pointer_scores: _pointer_scores()
+        self.keep_pointer_scores = False
         self._ptr = None       # what the pointer tokens of the forward in progress were built from
         self._taps = {}        # {layer: hidden states at the pointer tokens}
         slot_cfg = slot_cfg or {}
@@ -371,6 +373,20 @@ class ThreeDRAEJEPA(FusionGVJEPA):
         questions = self._ptr["query_tokens"].to(pooled.dtype)
         return ((pooled * questions[:, None] + total) / (questions + placeholders).clamp_min(1)[:, None],)
 
+    def _pointer_scores(self) -> dict | None:
+        """Where every placeholder of the batch points (evaluation, keep_pointer_scores): {"rows" (N,),
+        "init" (N, V * P) the untrained weights' scores, <layer>: (N, V * P) logits, "rays" (B, V * P, 6),
+        "valid" (B, V), "grid" (h, w)}; the tokens are in the order of the batch's slots. None without names."""
+        ptr, last = self._ptr, self.x_encoder.last
+        if ptr is None or not self._taps:
+            return None
+        rows = ptr["rows"]
+        cells = last["features"].shape[2]
+        pad = ~last["valid"][rows][:, :, None].expand(-1, -1, cells).flatten(1)
+        return {"rows": rows, "init": ptr["similarity"][0], "rays": last["rays"].flatten(1, 2).float(),
+                "valid": last["valid"], "grid": last["grid"],
+                **self.pointers.scores(self._taps, ptr["scene"], rows, pad)}
+
     def _pointer_loss(self, slots, ground) -> dict:
         ptr, taps, self._ptr, self._taps = self._ptr, self._taps, None, {}
         if ptr is None or slots is None or ground is None or not any(ground.get("views") or []):
@@ -444,6 +460,7 @@ class ThreeDRAEJEPA(FusionGVJEPA):
             if self.object_tokens is not None:
                 self.slot_metrics = None if self._token_outputs is None else self._slot_loss(slots)
             if self.pointers is not None:
+                self.pointer_scores = self._pointer_scores() if self.keep_pointer_scores else None
                 self.pointer_metrics = self._pointer_loss(slots, ground)
             if self.numeric_head is not None:
                 self.numeric_output = self._numeric()

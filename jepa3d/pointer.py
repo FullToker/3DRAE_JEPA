@@ -114,6 +114,19 @@ class ObjectPointers(nn.Module):
                 out[f"l{k}_errors"] = self._error(logits.detach(), labels)
             return out
 
+    @torch.no_grad()
+    def scores(self, hidden: dict, scene: torch.Tensor, rows: torch.Tensor, pad: torch.Tensor) -> dict:
+        """The pointing scores of every placeholder, labelled or not (jepa3d/tools/triangulate_direction.py):
+        hidden {layer: (N, h)} states at the N tokens, scene (B, V * P, h), rows (N,), pad (N, V * P) cells
+        of padded views -> {layer: (N, V * P) logits as in terms(), -inf on padded cells}."""
+        with torch.autocast(device_type=scene.device.type, enabled=False):
+            scene, out = scene.float(), {}
+            for k in self.layers:
+                keys = F.normalize(self.key[str(k)](scene), dim=-1)
+                query = F.normalize(self.read[str(k)](hidden[k].float()), dim=-1)
+                out[k] = (per_row(rows, query, keys.transpose(1, 2)) / self.temperature).masked_fill(pad, float("-inf"))
+            return out
+
     @staticmethod
     def _hit(scores: torch.Tensor, near: torch.Tensor) -> torch.Tensor:
         return near.gather(1, scores.argmax(1, keepdim=True)).squeeze(1).float()
