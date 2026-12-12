@@ -22,7 +22,7 @@
 set -euo pipefail
 RUN=${RUN:?give RUN=<experiment>}
 MAIN="/glob/g01-cache/pf/Yushuo/3DRAE_JEPA"
-CODE="/glob/g01-cache/pf/Yushuo/3DRAE_JEPA_tri"
+CODE=${CODE:-/glob/g01-cache/pf/Yushuo/3DRAE_JEPA_tri}   # objptr_geo_v1: CODE=/glob/g01-cache/pf/Yushuo/3DRAE_JEPA_geo
 VJEPA="/glob/g01-cache/pf/Yushuo/vjepa201"
 CONTAINER="/glob/g01-cache/pf/Yushuo/container/vjepa21v2.sif"
 EXP="experiments/depth_probe"
