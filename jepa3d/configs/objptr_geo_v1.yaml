@@ -1,0 +1,114 @@
+# ──────────────────────────────────────────────────────────────────
+# objptr_geo_v1: objptr_ans_v1 with 3DRAE's scene tokens next to dino.txt's
+# ──────────────────────────────────────────────────────────────────
+#
+# Why: no model so far answers relative direction from the scene. Two facts, found apart:
+#   - objptr_ans_v1's placeholders find the objects (71% on unseen scenes), and a rule on their
+#     pointing rays answers VSI-Bench direction at 60-63%, 92% with the true depth (tri_direction).
+#   - an object's depth cannot be read from objptr_ans_v1's scene tokens (dino.txt; ray probe 0.58 m,
+#     R2 0.22), but it can from 3DRAE's (hardneg_v1, anstok_v1: 0.36-0.41 m, R2 0.64-0.70).
+#   The model that finds the objects has no depth; the models that have depth cannot find the objects.
+# Here: everything of objptr_ans_v1, and the encoder gives both sets of tokens
+# (jepa3d/x_encoder_both.py): dino.txt's cells first (the placeholders point at them as before),
+# then 3DRAE's latent scene tokens. 712 -> 1744 scene tokens for 8 views. Nothing else changes:
+# same data, steps, losses, init. No depth input and nothing from outside the two frozen encoders.
+# Compare with objptr_ans_v1 (same without 3DRAE) and anstok_v1 (3DRAE without placeholders).
+# Everything lives in experiments/objptr_geo_v1/ on the server.
+#
+# Run (branch objptr_geo, own worktree): jepa3d/trainbatch/slots_train.sbatch with NAME=objptr_geo_v1,
+# CODE=<worktree>, DATA=<main>/experiments/objptr_v1/data; VSI-Bench controls with
+# DATA=<main>/experiments/scneg_v1/data (rows ordered so that "shuffled" is another scene).
+# ──────────────────────────────────────────────────────────────────
+
+init_vljepa_ckpt: ${VJEPA_ROOT}/ckpts/open_vljepa/best.pt
+
+rae:
+  encoder: dinotxt_3drae   # jepa3d/x_encoder_both.py: dino.txt cells, then 3DRAE latents
+  feature_config: configs/models/dino2_feature.yaml   # 3DRAE, relative to this repo
+  pool: 2            # patches averaged per side: 16 x 22 -> 8 x 11 tokens per view
+  max_views: 32
+
+slots:
+  enabled: true
+  mode: pointer     # jepa3d/pointer.py
+  layers: [2]    # objptr_v1: [2, 4]; objptr_v1_l2: [2]; objptr_v1_l4: [4]
+
+answer_token:
+  enabled: true
+
+fusion:
+  x_encoder_type: 3drae
+  x_encoder_output_dim: 768
+
+model:
+  query_model_name: meta-llama/Llama-3.2-1B
+  predictor_llama_layers: 8
+  max_query_tokens: 256
+  y_encoder_name: google/embeddinggemma-300m
+  max_target_tokens: 256
+  shared_embed_dim: 1536
+  y_encoder_lr_multiplier: 0.05
+  hf_cache_dir: ${VJEPA_ROOT}/ckpts
+
+data:
+  train_manifests:
+    - ${RAE_ROOT}/experiments/objptr_v1/data/train_f8.jsonl
+  val_manifests:
+    - ${RAE_ROOT}/experiments/objptr_v1/data/holdout_f8.jsonl   # shuffled, all rows have negatives
+  # true object centres of every scene; the rows' "ground" labels index into it
+  ground_objects: ${RAE_ROOT}/experiments/objptr_v1/data/scene_objects.json
+  mask_key: answer_key   # InfoNCE: equal answer_key pairs are masked
+  short_answers: true    # the short form of each answer and its wrong answers (jepa3d/answer.py)
+  num_negatives: 3       # wrong answers per row in training (4-way choice); validation scores all
+  image_size: [224, 308]    # (H, W), multiple of 14, ScanNet aspect, as 3DRAE's ScanNet examples
+  num_workers: 8
+  val_num_workers: 2
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2
+
+train:
+  seed: 42
+  device: cuda
+  precision: bf16
+  output_dir: ${RAE_ROOT}/experiments/objptr_geo_v1/ckpt
+
+  batch_size: 32
+  gradient_accumulation_steps: 4
+  # effective batch = 32 * 4 * 3 GPUs = 384. max_steps counts per-rank
+  # micro-batches: 6870 * 32 * 3 = 660k samples = about 1 epoch of train_f8.jsonl
+  # (658,518 rows)
+  # = 1717 optimizer updates.
+  max_steps: 6870
+  hard_weight: 1.0
+  answer_weight: 1.0    # the answer token's two terms against the sentence's two terms
+  pointer_weight: 1.0   # times the pointing loss, summed over the two layers
+
+  clip_grad_norm: 1.0
+  log_every: 50
+  save_every: 0      # final.pt only
+  val_every: 500
+  val_max_batches: 60   # 1920 holdout rows
+  val_batch_size: 32
+
+  learning_rate: 1.0e-4
+  min_lr: 1.0e-5
+  warmup_steps: 200   # optimizer updates
+  weight_decay: 0.01
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  adam_eps: 1.0e-8
+  scheduler: cosine
+  temperature: 0.07
+
+mlflow:
+  enabled: true
+  env_file: ${VJEPA_ROOT}/.env/mlflow.env
+  tracking_uri: "file:///glob/g01-cache/pf/Yushuo/mlruns"
+  experiment_name: vljepa_sft_from_ckpt
+  run_name: objptr_geo_v1
+  log_params: true
+  tags:
+    project: vljepa-3drae
+    variant: dinotxt-patches-704-plus-3drae-1024
+    data: vsi590k-spar-f8-hardneg-ground-visible

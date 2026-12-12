@@ -61,6 +61,7 @@ follows the placeholders and is not part of the mean either.
 Config (YAML) layout matches fusion_gv's, with
     fusion:  x_encoder_type: 3drae, x_encoder_output_dim: 768
     rae:     feature_config, max_views; or encoder: dinotxt, pool, max_views (dino.txt patches instead of 3DRAE)
+             or encoder: dinotxt_3drae, pool, max_views, feature_config (both: jepa3d/x_encoder_both.py)
     slots:   enabled, hidden, mode (add | tokens | text: dino.txt name vectors, jepa3d/names.py | pointer), layers
     name_target: enabled, hidden (jepa3d/names.py)
     numeric_head: enabled, hidden
@@ -95,6 +96,12 @@ class ThreeDRAEJEPA(FusionGVJEPA):
             from jepa3d.x_encoder_dinotxt import DinoTxtXEncoder
             x_encoder = DinoTxtXEncoder(dim=config.fusion.x_encoder_output_dim, pool=rae_cfg.get("pool", 2),
                                         max_views=rae_cfg.get("max_views", 32))
+        elif rae_cfg.get("encoder") == "dinotxt_3drae":   # both encoders' tokens (jepa3d/x_encoder_both.py)
+            from jepa3d.x_encoder_both import DinoTxt3DRAEXEncoder
+            x_encoder = DinoTxt3DRAEXEncoder(
+                dim=config.fusion.x_encoder_output_dim, pool=rae_cfg.get("pool", 2),
+                max_views=rae_cfg.get("max_views", 32),
+                feature_config=rae_cfg.get("feature_config", "configs/models/dino2_feature.yaml"))
         else:
             x_encoder = ThreeDRAEXEncoder(
                 feature_config=rae_cfg.get("feature_config", "configs/models/dino2_feature.yaml"),
@@ -125,8 +132,9 @@ class ThreeDRAEJEPA(FusionGVJEPA):
         self._taps = {}        # {layer: hidden states at the pointer tokens}
         slot_cfg = slot_cfg or {}
         if slot_cfg.get("enabled") and slot_cfg.get("mode") == "pointer":   # jepa3d/pointer.py
-            if rae_cfg.get("encoder") != "dinotxt":
-                raise ValueError("slots.mode: pointer needs rae.encoder: dinotxt (scene tokens laid out by cell)")
+            if rae_cfg.get("encoder") not in ("dinotxt", "dinotxt_3drae"):
+                raise ValueError("slots.mode: pointer needs rae.encoder: dinotxt or dinotxt_3drae "
+                                 "(scene tokens laid out by cell, first in the encoder's output)")
             self.pointers = ObjectPointers(self.vis_proj.out_features, slot_cfg.get("layers", (2, 4)),
                                            slot_cfg.get("embed", 256))
             self.predictor.register_forward_pre_hook(self._append_tokens, with_kwargs=True)

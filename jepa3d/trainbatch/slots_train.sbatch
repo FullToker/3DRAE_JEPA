@@ -47,16 +47,25 @@ ROOT="/glob/g01-cache/pf/Yushuo/3DRAE_JEPA"
 VJEPA="/glob/g01-cache/pf/Yushuo/vjepa201"
 CONTAINER="/glob/g01-cache/pf/Yushuo/container/vjepa21v2.sif"
 NAME=${NAME:-slots_v1}   # slots_v1 | slots_v2 (give sbatch --output and --error in its logs folder)
-EXP="experiments/$NAME"
+EXP="$ROOT/experiments/$NAME"
 CONFIG="jepa3d/configs/$NAME.yaml"
 DATA=${DATA:-$EXP/data}   # manifests with slots; an experiment that reuses another one's passes DATA=experiments/<other>/data
+case "$DATA" in /*) ;; *) DATA="$ROOT/$DATA" ;; esac
+# CODE=<worktree of another branch>: its code and config run; data, checkpoints and results stay those of
+#   the main checkout (objptr_geo_v1: CODE=/glob/g01-cache/pf/Yushuo/3DRAE_JEPA_geo)
+CODE=${CODE:-$ROOT}
+# EVAL_DATA=<folder>: the evaluation's manifests, if not DATA's (experiments/scneg_v1/data: VSI-Bench rows
+#   ordered so that "shuffled" is another scene, same holdout)
+EVAL_DATA=${EVAL_DATA:-$DATA}
+case "$EVAL_DATA" in /*) ;; *) EVAL_DATA="$ROOT/$EVAL_DATA" ;; esac
 # DELEX_EVAL=1: train mode evaluates a second time with all rows delexicalized (jepa3d/delex.py),
 #   eval mode only that way -> results/eval_<ckpt>_delex.json
 # MODES="<mode> ...": only these visual inputs / controls; SUFFIX=<text>: appended to the eval file's name
 #   (MODE=eval of an old checkpoint with a new control must not overwrite its eval_final.json)
 # NUMERIC="<jsonl> ..." WEIGHTS=<json of jepa3d/balance.py>: numeric questions for models with a numeric head
 
-cd "$ROOT"
+cd "$CODE"
+[ -e checkpoints ] || ln -s "$ROOT/checkpoints" checkpoints   # 3DRAE and dino.txt weights, not tracked
 mkdir -p "$EXP/logs" "$EXP/results"
 if [ ! -f "$DATA/train_f8.jsonl" ] && [ "$MODE" = train ]; then   # shards of slots_data.sbatch -> one manifest
     cat "$DATA"/train_f8.jsonl.part[0-9] > "$DATA/train_f8.jsonl.tmp"
@@ -78,6 +87,7 @@ SIF="srun singularity exec \
     --env MLFLOW_ALLOW_FILE_STORE=true \
     --env PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     --env VJEPA_ROOT=$VJEPA \
+    --env RAE_ROOT=$ROOT \
     -H $VJEPA:/home/go98qit \
     --bind /glob/g01-cache:/glob/g01-cache \
     $CONTAINER"
@@ -87,8 +97,8 @@ run_eval() {   # <checkpoint> <output json> [extra eval_holdout.py args]
     shift 2
     echo "[eval $ckpt] start $(date)"
     $SIF python3 jepa3d/tools/eval_holdout.py --config "$CONFIG" --checkpoint "$ckpt" \
-        --holdout "$DATA/holdout_f8.jsonl" \
-        --eval "$DATA/vsibench_test_posed_f8.jsonl" "$DATA/vsibench_debiased_posed_f8.jsonl" \
+        --holdout "$EVAL_DATA/holdout_f8.jsonl" \
+        --eval "$EVAL_DATA/vsibench_test_posed_f8.jsonl" "$EVAL_DATA/vsibench_debiased_posed_f8.jsonl" \
         ${NUMERIC:+--numeric $NUMERIC} ${WEIGHTS:+--answer-weights "$WEIGHTS"} ${MODES:+--modes $MODES} \
         --output "$out" "$@"
 }
