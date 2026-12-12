@@ -15,7 +15,7 @@
 # Compare with objptr_ans_v1 (same without 3DRAE) and anstok_v1 (3DRAE without placeholders).
 # Everything lives in experiments/objptr_geo_v1/ on the server.
 #
-# Run (branch objptr_geo, own worktree): jepa3d/trainbatch/slots_train.sbatch with NAME=objptr_geo_v1,
+# Run (branch objptr_geo, own worktree, 6 GPUs): jepa3d/trainbatch/slots_train.sbatch with NAME=objptr_geo_v1, NUM_GPUS=6,
 # CODE=<worktree>, DATA=<main>/experiments/objptr_v1/data; VSI-Bench controls with
 # DATA=<main>/experiments/scneg_v1/data (rows ordered so that "shuffled" is another scene).
 # ──────────────────────────────────────────────────────────────────
@@ -73,10 +73,14 @@ train:
   precision: bf16
   output_dir: ${RAE_ROOT}/experiments/objptr_geo_v1/ckpt
 
-  batch_size: 32
+  # 1744 scene tokens do not fit in 80 GB at 32 rows per GPU (out of memory in the first step), so
+  # 16 rows on each of 6 GPUs instead of 32 on 3: the same 96 rows per step, whose long-answer
+  # InfoNCE is computed over all GPUs together, and the same number of steps and updates.
+  # The short answer's InfoNCE is per GPU: 16 rows here, 32 in objptr_ans_v1.
+  batch_size: 16
   gradient_accumulation_steps: 4
-  # effective batch = 32 * 4 * 3 GPUs = 384. max_steps counts per-rank
-  # micro-batches: 6870 * 32 * 3 = 660k samples = about 1 epoch of train_f8.jsonl
+  # effective batch = 16 * 4 * 6 GPUs = 384. max_steps counts per-rank
+  # micro-batches: 6870 * 16 * 6 = 660k samples = about 1 epoch of train_f8.jsonl
   # (658,518 rows)
   # = 1717 optimizer updates.
   max_steps: 6870
