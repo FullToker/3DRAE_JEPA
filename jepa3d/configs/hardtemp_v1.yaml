@@ -1,0 +1,117 @@
+# ──────────────────────────────────────────────────────────────────
+# hardtemp_v1: objptr_geo_v1 with a lower temperature on the same-question terms
+# ──────────────────────────────────────────────────────────────────
+#
+# Why: objptr_geo_v1 finds the objects and has their depth in its scene tokens, and still answers
+# relative direction without the scene. What is left is the strength of the learning signal: a right
+# and a wrong answer of the same question are almost the same target (cosine 0.98, flip similarity
+# check), so even a prediction equal to the right target scores only 0.02 / 0.07 = 0.29 logits above
+# the wrong one, and the gradient is about 1/7 of that of an unrelated negative. objptr_geo_v1 ended
+# at hard_loss 0.9, hard_acc 0.5.
+# Here: everything of objptr_geo_v1, and the two same-question terms (sentence and short answer)
+# divide by train.hard_temperature = 0.02 instead of 0.07 (3.5 times the score difference). InfoNCE
+# keeps 0.07. Same data, steps, model, init. Compare with objptr_geo_v1.
+# Everything lives in experiments/hardtemp_v1/ on the server.
+#
+# Run (branch hardtemp, worktree 3DRAE_JEPA_geo, 6 GPUs): jepa3d/trainbatch/slots_train.sbatch with
+# NAME=hardtemp_v1, NUM_GPUS=6, CODE=<worktree>, DATA=experiments/objptr_v1/data,
+# EVAL_DATA=experiments/scneg_v1/data (rows ordered so that "shuffled" is another scene).
+# ──────────────────────────────────────────────────────────────────
+
+init_vljepa_ckpt: ${VJEPA_ROOT}/ckpts/open_vljepa/best.pt
+
+rae:
+  encoder: dinotxt_3drae   # jepa3d/x_encoder_both.py: dino.txt cells, then 3DRAE latents
+  feature_config: configs/models/dino2_feature.yaml   # 3DRAE, relative to this repo
+  pool: 2            # patches averaged per side: 16 x 22 -> 8 x 11 tokens per view
+  max_views: 32
+
+slots:
+  enabled: true
+  mode: pointer     # jepa3d/pointer.py
+  layers: [2]    # objptr_v1: [2, 4]; objptr_v1_l2: [2]; objptr_v1_l4: [4]
+
+answer_token:
+  enabled: true
+
+fusion:
+  x_encoder_type: 3drae
+  x_encoder_output_dim: 768
+
+model:
+  query_model_name: meta-llama/Llama-3.2-1B
+  predictor_llama_layers: 8
+  max_query_tokens: 256
+  y_encoder_name: google/embeddinggemma-300m
+  max_target_tokens: 256
+  shared_embed_dim: 1536
+  y_encoder_lr_multiplier: 0.05
+  hf_cache_dir: ${VJEPA_ROOT}/ckpts
+
+data:
+  train_manifests:
+    - ${RAE_ROOT}/experiments/objptr_v1/data/train_f8.jsonl
+  val_manifests:
+    - ${RAE_ROOT}/experiments/objptr_v1/data/holdout_f8.jsonl   # shuffled, all rows have negatives
+  # true object centres of every scene; the rows' "ground" labels index into it
+  ground_objects: ${RAE_ROOT}/experiments/objptr_v1/data/scene_objects.json
+  mask_key: answer_key   # InfoNCE: equal answer_key pairs are masked
+  short_answers: true    # the short form of each answer and its wrong answers (jepa3d/answer.py)
+  num_negatives: 3       # wrong answers per row in training (4-way choice); validation scores all
+  image_size: [224, 308]    # (H, W), multiple of 14, ScanNet aspect, as 3DRAE's ScanNet examples
+  num_workers: 8
+  val_num_workers: 2
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2
+
+train:
+  seed: 42
+  device: cuda
+  precision: bf16
+  output_dir: ${RAE_ROOT}/experiments/hardtemp_v1/ckpt
+
+  # 1744 scene tokens do not fit in 80 GB at 32 rows per GPU (out of memory in the first step), so
+  # 16 rows on each of 6 GPUs instead of 32 on 3: the same 96 rows per step, whose long-answer
+  # InfoNCE is computed over all GPUs together, and the same number of steps and updates.
+  # The short answer's InfoNCE is per GPU: 16 rows here, 32 in objptr_ans_v1.
+  batch_size: 16
+  gradient_accumulation_steps: 4
+  # effective batch = 16 * 4 * 6 GPUs = 384. max_steps counts per-rank
+  # micro-batches: 6870 * 16 * 6 = 660k samples = about 1 epoch of train_f8.jsonl
+  # (658,518 rows)
+  # = 1717 optimizer updates.
+  max_steps: 6870
+  hard_weight: 1.0
+  answer_weight: 1.0    # the answer token's two terms against the sentence's two terms
+  pointer_weight: 1.0   # times the pointing loss, summed over the two layers
+
+  clip_grad_norm: 1.0
+  log_every: 50
+  save_every: 0      # final.pt only
+  val_every: 500
+  val_max_batches: 60   # 1920 holdout rows
+  val_batch_size: 32
+
+  learning_rate: 1.0e-4
+  min_lr: 1.0e-5
+  warmup_steps: 200   # optimizer updates
+  weight_decay: 0.01
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  adam_eps: 1.0e-8
+  scheduler: cosine
+  temperature: 0.07
+  hard_temperature: 0.02   # same-question terms only; InfoNCE keeps temperature
+
+mlflow:
+  enabled: true
+  env_file: ${VJEPA_ROOT}/.env/mlflow.env
+  tracking_uri: "file:///glob/g01-cache/pf/Yushuo/mlruns"
+  experiment_name: vljepa_sft_from_ckpt
+  run_name: hardtemp_v1
+  log_params: true
+  tags:
+    project: vljepa-3drae
+    variant: dinotxt-patches-704-plus-3drae-1024
+    data: vsi590k-spar-f8-hardneg-ground-visible

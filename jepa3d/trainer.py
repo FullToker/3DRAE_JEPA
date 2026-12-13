@@ -134,8 +134,11 @@ def pointer_sums(terms: dict) -> dict:
 class HardNegTrainer(GVJEPATrainer):
     def __init__(self, *args, hard_weight: float = 1.0, slot_weight: float = 1.0, numeric_weight: float = 1.0,
                  ground_weight: float = 1.0, name_weight: float = 1.0, pointer_weight: float = 1.0,
-                 scene_weight: float = 1.0, answer_weight: float = 1.0, **kwargs):
+                 scene_weight: float = 1.0, answer_weight: float = 1.0, hard_temperature: float | None = None,
+                 **kwargs):
         super().__init__(*args, **kwargs)
+        # temperature of the two same-question terms (sentence and short answer); None: InfoNCE's
+        self.hard_temperature = self.temperature if hard_temperature is None else hard_temperature
         self.hard_weight = hard_weight
         self.slot_weight = slot_weight
         self.numeric_weight = numeric_weight
@@ -174,7 +177,7 @@ class HardNegTrainer(GVJEPATrainer):
             pred_short = out["pred_short"][rows]
             target_short = out["target"][start:start + len(rows)]
             logits, hard = choice_logits(pred_short, target_short, out["target"][start + len(rows):],
-                                         short_negatives, self.temperature)
+                                         short_negatives, self.hard_temperature)
             self._short = {"pred": pred_short, "target": target_short, "rows": rows, "logits": logits,
                            "hard": hard, "ids": text_ids(short_texts, device)}
         self._ground = {k[7:]: v for k, v in out.items() if k.startswith("ground_")} or None
@@ -191,7 +194,7 @@ class HardNegTrainer(GVJEPATrainer):
             return pred, target, None, None
         owner = torch.tensor([i for i, ns in enumerate(negatives) for _ in ns], device=device)
         slot = torch.tensor([k for ns in negatives for k in range(len(ns))], device=device)
-        logits, rows = hard_logits(pred, target, out["target"][B:B + len(flat)], owner, slot, self.temperature)
+        logits, rows = hard_logits(pred, target, out["target"][B:B + len(flat)], owner, slot, self.hard_temperature)
         return pred, target, logits, rows
 
     def _scene_terms(self, pred, target, rows):
