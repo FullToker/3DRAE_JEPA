@@ -83,7 +83,7 @@ from fusion_gv.gvjepa import FusionGVJEPA
 from fusion_gv.gvjepa_trainer import build_model_from_config as _build_fusion_gv_model
 from jepa3d.balance import KINDS
 from jepa3d.ground import GroundHead
-from jepa3d.oracle import DirectionHead, OracleTokens
+from jepa3d.oracle import ANSWERS, DirectionHead, OracleTokens
 from jepa3d.pointer import ObjectPointers, label_cells
 from jepa3d.slots import ObjectTokens, SlotEncoder
 from jepa3d.x_encoder import ThreeDRAEXEncoder, encode_patches, unpack_cams, view_counts
@@ -182,6 +182,8 @@ class ThreeDRAEJEPA(FusionGVJEPA):
             self.direction_head = DirectionHead(self.pred_proj.in_features, direction_cfg.get("hidden", 512))
             if self.numeric_head is None and self.name_head is None:
                 self.pred_proj.register_forward_pre_hook(lambda _m, args: setattr(self, "_pooled", args[0]))
+        # "pooled": the mean over the question tokens (arm D); "answer": the answer token's state (arm F)
+        self.direction_read = (direction_cfg or {}).get("read", "pooled")
 
         self.ground_head = None
         self.ground_metrics = None
@@ -206,6 +208,12 @@ class ThreeDRAEJEPA(FusionGVJEPA):
             # placeholders' hook appends first, and the answer token must be taken off first
             self.predictor.register_forward_pre_hook(self._append_answer, with_kwargs=True)
             self.predictor.register_forward_hook(self._remove_answer, with_kwargs=True, prepend=True)
+        if self.direction_head is not None and self.direction_read == "answer" and self.answer_proj is None:
+            raise ValueError("direction_head.read: answer needs answer_token.enabled")
+        # E1, arm G: the direction answers' target vectors are free parameters, not the Y-encoder's output
+        self.answer_table = None
+        if (answer_cfg or {}).get("free_targets"):
+            self.answer_table = torch.nn.Embedding(len(ANSWERS), self.pred_proj.out_features)
 
     def _append_answer(self, _module, args, kwargs):
         """Forward pre-hook on the predictor: x (B, S + L, h) gets the answer token appended."""
@@ -228,6 +236,9 @@ class ThreeDRAEJEPA(FusionGVJEPA):
     def _answer(self):
         hidden, self._answer_hidden = self._answer_hidden, None
         return self.answer_proj(hidden)
+
+    def _direction_input(self):
+        return self._answer_hidden if self.direction_read == "answer" else self._pooled
 
     def _tap_ground(self, _module, _args, out):
         self._ground_hidden = out[0] if isinstance(out, tuple) else out
@@ -419,6 +430,17 @@ class ThreeDRAEJEPA(FusionGVJEPA):
         return self.object_tokens.loss(self._token_outputs, slots["pos"][:, 0].to(device), slots["scale"].to(device))
 
     def encode_target(self, targets, device):
+        out = self._encode_text(targets, device)
+        if self.answer_table is None:
+            return out
+        known = [(i, ANSWERS.index(t.strip().lower())) for i, t in enumerate(targets) if t.strip().lower() in ANSWERS]
+        if not known:   # keep the table in the graph
+            return out + self.answer_table.weight.sum() * 0.0
+        at = torch.tensor([i for i, _ in known], device=device)
+        free = self.answer_table(torch.tensor([k for _, k in known], device=device)).to(out.dtype)
+        return out.index_copy(0, at, free)
+
+    def _encode_text(self, targets, device):
         """With the answer token the Y-encoder sees sentences and short answers together. Encoded in
         groups of similar length, a short answer is not padded to the length of a sentence (the mean
         over tokens ignores padding, so the vectors are the same); one padded batch ran out of GPU
@@ -447,7 +469,7 @@ class ThreeDRAEJEPA(FusionGVJEPA):
             if self.name_head is not None:
                 out["name_pred"] = self.name_head(self._pooled.float())
             if self.direction_head is not None:
-                out["direction"] = self.direction_head(self._pooled)
+                out["direction"] = self.direction_head(self._direction_input())
             if self.answer_proj is not None:
                 out["pred_short"] = self._answer()
             if self.scene_negatives and self.training and len(queries) > 1:
@@ -471,7 +493,7 @@ class ThreeDRAEJEPA(FusionGVJEPA):
             if self.name_head is not None:
                 self.name_output = self.name_head(self._pooled.float())
             if self.direction_head is not None:
-                self.direction_output = self.direction_head(self._pooled)
+                self.direction_output = self.direction_head(self._direction_input())
             if self.answer_proj is not None:
                 self.answer_output = self._answer()
             return pred
