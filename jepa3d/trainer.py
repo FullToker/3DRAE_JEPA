@@ -46,6 +46,10 @@ pointer (models with object pointers, jepa3d/pointer.py): pointer_weight times
 the pointing loss, summed over the supervised layers. Per layer k the log gets
 ptr_l<k>_loss, ptr_l<k>_acc (best cell on the object) and ptr_l<k>_error_m
 (mean), with ptr_init_acc / ptr_raw_acc for the untrained choice.
+
+hidden view (models with hidden_view, jepa3d/hidden_view.py): view_weight times the model's loss on the
+query tokens of the hidden views. view_loss and view_acc (the right cell among the hidden view's own
+cells) are logged; validation hides nothing.
 """
 
 import json
@@ -134,7 +138,7 @@ def pointer_sums(terms: dict) -> dict:
 class HardNegTrainer(GVJEPATrainer):
     def __init__(self, *args, hard_weight: float = 1.0, slot_weight: float = 1.0, numeric_weight: float = 1.0,
                  ground_weight: float = 1.0, name_weight: float = 1.0, pointer_weight: float = 1.0,
-                 scene_weight: float = 1.0, answer_weight: float = 1.0, **kwargs):
+                 scene_weight: float = 1.0, answer_weight: float = 1.0, view_weight: float = 1.0, **kwargs):
         super().__init__(*args, **kwargs)
         self.hard_weight = hard_weight
         self.slot_weight = slot_weight
@@ -144,6 +148,8 @@ class HardNegTrainer(GVJEPATrainer):
         self.pointer_weight = pointer_weight
         self.scene_weight = scene_weight
         self.answer_weight = answer_weight
+        self.view_weight = view_weight
+        self._view = None       # the model's hidden-view terms of the last forward
         self._short = None      # the answer token's terms of the last forward
         self._pred_neg = None   # the model's prediction for the questions in another scene, last forward
         self._ptr = None      # the model's pointer terms of the last forward
@@ -178,6 +184,7 @@ class HardNegTrainer(GVJEPATrainer):
             self._short = {"pred": pred_short, "target": target_short, "rows": rows, "logits": logits,
                            "hard": hard, "ids": text_ids(short_texts, device)}
         self._ground = {k[7:]: v for k, v in out.items() if k.startswith("ground_")} or None
+        self._view = {k[5:]: v for k, v in out.items() if k.startswith("view_")} or None
         B = len(negatives)
         self._ptr = {k[4:]: v for k, v in out.items() if k.startswith("ptr_")} or None
         self._pred_neg = out.get("pred_neg")
@@ -276,6 +283,12 @@ class HardNegTrainer(GVJEPATrainer):
                 loss = loss + self.pointer_weight * self._ptr["loss"]
                 for key, value in pointer_sums(self._ptr).items():
                     self._sums[key] += value
+            if self._view is not None:
+                loss = loss + self.view_weight * self._view["loss"]
+                queries = len(self._view["hits"])
+                self._sums["view_loss"] += self._view["loss"].item() * queries
+                self._sums["view_acc"] += self._view["hits"].sum().item()
+                self._sums["view_queries"] += queries
             if self._short is not None:
                 s = self._short
                 own = weights[s["rows"]]
@@ -315,6 +328,8 @@ class HardNegTrainer(GVJEPATrainer):
                           if k.startswith("ptr_") and k != "ptr_names"},
                        **({k: self._sums[k] / max(self._sums["scene_rows"], 1) for k in ("scene_loss", "scene_acc")}
                           if self._pred_neg is not None else {}),
+                       **({k: self._sums[k] / self._sums["view_queries"] for k in ("view_loss", "view_acc")}
+                          if self._sums["view_queries"] else {}),
                        **({"short_loss": self._sums["short_loss"] / self._sums["short_rows"],
                            "short_hard_loss": self._sums["short_hard_loss"] / max(self._sums["short_hard_rows"], 1),
                            "short_hard_acc": self._sums["short_hard_acc"] / max(self._sums["short_hard_rows"], 1)}

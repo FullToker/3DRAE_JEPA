@@ -1,0 +1,111 @@
+# ──────────────────────────────────────────────────────────────────
+# hidview_v1: anstok_v1 + hidden-view feature prediction
+# ──────────────────────────────────────────────────────────────────
+#
+# Why: the models so far are trained on answer text only (plus, in the objptr line, object names found
+# by a vocabulary and pointing labels from 3D annotation). A probe on frozen objptr models finds almost
+# no relative direction in the object states (experiments/latent_probe). The aim here is a general
+# model: the scene latent itself must hold where things are, learned without labels or parsing.
+#
+# What: for half of the training rows one of the 8 views is not given to the model, only its camera.
+# 48 query tokens (camera rays through cells of that view) follow the question; each must give the
+# frozen 3DRAE encoder's own (DINOv2) feature of its cell, chosen among all hidden cells of the batch.
+# No object placeholders, no pointing loss, no names. Everything else is anstok_v1 (3DRAE scene tokens,
+# answer token, same data, same schedule). Inference hides nothing.
+#
+# Compare with anstok_v1 (experiments/anstok_v1, VSI-Bench 36.0 real / 31.6 other scene).
+# Run: NAME=hidview_v1 DATA=experiments/slots_v2/data EVAL_DATA=experiments/scneg_v1/data
+#      CODE=/glob/g01-cache/pf/Yushuo/3DRAE_JEPA_hv with jepa3d/trainbatch/slots_train.sbatch;
+#      then jepa3d/trainbatch/hidden_view_eval.sbatch (hidden-view accuracy on holdout scenes,
+#      real / other scene / no scene).
+# ──────────────────────────────────────────────────────────────────
+
+init_vljepa_ckpt: ${VJEPA_ROOT}/ckpts/open_vljepa/best.pt
+
+rae:
+  feature_config: configs/models/dino2_feature.yaml   # relative to this repo
+  max_views: 32
+
+answer_token:
+  enabled: true
+
+hidden_view:      # jepa3d/hidden_view.py
+  enabled: true
+  share: 0.5      # of the training rows get one view hidden
+  cells: 48       # query tokens per hidden view (of its 8 x 11 = 88 cells)
+  pool: 2         # patches averaged per side for the target features
+
+fusion:
+  x_encoder_type: 3drae
+  x_encoder_output_dim: 768
+
+model:
+  query_model_name: meta-llama/Llama-3.2-1B
+  predictor_llama_layers: 8
+  max_query_tokens: 256
+  y_encoder_name: google/embeddinggemma-300m
+  max_target_tokens: 256
+  shared_embed_dim: 1536
+  y_encoder_lr_multiplier: 0.05
+  hf_cache_dir: ${VJEPA_ROOT}/ckpts
+
+data:
+  train_manifests:
+    - ${RAE_ROOT}/experiments/slots_v2/data/train_f8.jsonl
+  val_manifests:
+    - ${RAE_ROOT}/experiments/slots_v2/data/holdout_f8.jsonl   # shuffled, all rows have negatives
+  mask_key: answer_key   # InfoNCE: equal answer_key pairs are masked
+  num_negatives: 3       # wrong answers per row in training (4-way choice); validation scores all
+  short_answers: true    # the short form of each answer and its wrong answers (jepa3d/answer.py)
+  image_size: [224, 308]    # (H, W), multiple of 14, ScanNet aspect, as 3DRAE's ScanNet examples
+  num_workers: 8
+  val_num_workers: 2
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2
+
+train:
+  seed: 42
+  device: cuda
+  precision: bf16
+  output_dir: ${RAE_ROOT}/experiments/hidview_v1/ckpt
+
+  batch_size: 32
+  gradient_accumulation_steps: 4
+  # effective batch = 32 * 4 * 3 GPUs = 384. max_steps counts per-rank
+  # micro-batches: 6870 * 32 * 3 = 660k samples = about 1 epoch of train_f8.jsonl
+  # (about 95% of 694,280 rows; exact count in train_f8.jsonl.stats.json)
+  # = 1717 optimizer updates.
+  max_steps: 6870
+  hard_weight: 1.0
+  answer_weight: 1.0   # the answer token's two terms against the sentence's two terms
+  view_weight: 1.0     # the hidden-view term
+
+  clip_grad_norm: 1.0
+  log_every: 50
+  save_every: 0      # final.pt only (~11 GB)
+  val_every: 500
+  val_max_batches: 60   # 1920 holdout rows
+  val_batch_size: 32
+
+  learning_rate: 1.0e-4
+  min_lr: 1.0e-5
+  warmup_steps: 200   # optimizer updates
+  weight_decay: 0.01
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  adam_eps: 1.0e-8
+  scheduler: cosine
+  temperature: 0.07
+
+mlflow:
+  enabled: true
+  env_file: ${VJEPA_ROOT}/.env/mlflow.env
+  tracking_uri: "file:///glob/g01-cache/pf/Yushuo/mlruns"
+  experiment_name: vljepa_sft_from_ckpt
+  run_name: hidview_v1
+  log_params: true
+  tags:
+    project: vljepa-3drae
+    variant: A-3drae-dino2-1024
+    data: vsi590k-spar-f8-hardneg-short

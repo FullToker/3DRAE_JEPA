@@ -68,6 +68,14 @@ Config (YAML) layout matches fusion_gv's, with
     ground:  enabled, layer, hidden
     scene_negatives: enabled, rows
     answer_token: enabled
+    hidden_view: enabled, cells, share, pool (jepa3d/hidden_view.py)
+
+With "hidden_view: {enabled: true}" (jepa3d/hidden_view.py) forward() takes one view out of the input
+of a share of the rows and appends query tokens for cells of that view (camera rays only) after the
+question; their outputs are removed before the mean over the question tokens and must give the frozen
+encoder's features of those cells: forward() returns "view_loss" and "view_hits".
+predict_embedding() hides nothing, so inference is unchanged. In evaluation mode forward() hides a
+view only if self.hide_in_eval is set (jepa3d/tools/eval_hidden_view.py).
 """
 
 from functools import partial
@@ -82,6 +90,7 @@ from fusion_gv.gvjepa import FusionGVJEPA
 from fusion_gv.gvjepa_trainer import build_model_from_config as _build_fusion_gv_model
 from jepa3d.balance import KINDS
 from jepa3d.ground import GroundHead
+from jepa3d.hidden_view import HiddenView, cell_rays, take_out
 from jepa3d.pointer import ObjectPointers, label_cells
 from jepa3d.slots import ObjectTokens, SlotEncoder
 from jepa3d.x_encoder import ThreeDRAEXEncoder, encode_patches, unpack_cams, view_counts
@@ -90,7 +99,7 @@ from jepa3d.x_encoder import ThreeDRAEXEncoder, encode_patches, unpack_cams, vie
 class ThreeDRAEJEPA(FusionGVJEPA):
     def __init__(self, config, rae_cfg: dict | None = None, slot_cfg: dict | None = None,
                  numeric_cfg: dict | None = None, ground_cfg: dict | None = None, name_cfg: dict | None = None,
-                 scene_cfg: dict | None = None, answer_cfg: dict | None = None):
+                 scene_cfg: dict | None = None, answer_cfg: dict | None = None, view_cfg: dict | None = None):
         rae_cfg = rae_cfg or {}
         if rae_cfg.get("encoder", "3drae") == "dinotxt":   # baseline without 3DRAE (jepa3d/x_encoder_dinotxt.py)
             from jepa3d.x_encoder_dinotxt import DinoTxtXEncoder
@@ -184,6 +193,23 @@ class ThreeDRAEJEPA(FusionGVJEPA):
             layer = self.predictor.layers[ground_cfg.get("layer", 4) - 1]
             layer.register_forward_hook(self._tap_ground)
 
+        self.hidden_view = None
+        self.hide_in_eval = False
+        self._view_in = None     # query tokens (B, Q, h) and their mask (B, Q) for the predictor call to come
+        self._view_out = None    # the predictor's outputs at them
+        if (view_cfg or {}).get("enabled"):
+            if self.pointers is not None or self.object_tokens is not None or self.scene_negatives:
+                raise ValueError("hidden_view cannot be combined with slots.mode: pointer / tokens or scene_negatives")
+            self.view_pool = view_cfg.get("pool", 2)
+            cells = getattr(x_encoder, "_features", None)   # dino.txt encoders pool their own cells
+            feat_dim = x_encoder.feat_proj[0].normalized_shape[0] if cells else x_encoder.rae.encoder.hidden_size
+            self.hidden_view = HiddenView(self.vis_proj.out_features, feat_dim, view_cfg.get("cells", 48),
+                                          view_cfg.get("share", 0.5))
+            # registered before the answer token's hooks: the input is [scene, question, view queries,
+            # answer token], and the answer token is taken off first
+            self.predictor.register_forward_pre_hook(self._append_views, with_kwargs=True)
+            self.predictor.register_forward_hook(self._remove_views, with_kwargs=True, prepend=True)
+
         self.answer_proj = None
         self.answer_output = None
         self._answer_hidden = None
@@ -197,6 +223,68 @@ class ThreeDRAEJEPA(FusionGVJEPA):
             # placeholders' hook appends first, and the answer token must be taken off first
             self.predictor.register_forward_pre_hook(self._append_answer, with_kwargs=True)
             self.predictor.register_forward_hook(self._remove_answer, with_kwargs=True, prepend=True)
+
+    @torch.no_grad()
+    def _cell_features(self, images: torch.Tensor):
+        """images (b, 3, H, W) -> the frozen encoder's features (b, h * w, C) on the pooled grid, (h, w),
+        and the side of a cell in pixels."""
+        if hasattr(self.x_encoder, "_features"):   # dino.txt: its own pooled cells
+            from jepa3d.x_encoder_dinotxt import PATCH
+            grid = self.x_encoder._features(images[:, None])[:, 0]                      # (b, h, w, C)
+            return grid.flatten(1, 2), tuple(grid.shape[1:3]), PATCH * self.x_encoder.pool
+        rae = self.x_encoder.rae
+        patch = rae.neck.patch_size
+        feats = encode_patches(rae, images[:, None])[:, 0].float()                      # (b, P, C)
+        grid = feats.unflatten(1, (images.shape[-2] // patch, images.shape[-1] // patch)).permute(0, 3, 1, 2)
+        grid = F.avg_pool2d(grid, self.view_pool).permute(0, 2, 3, 1)
+        return grid.flatten(1, 2), tuple(grid.shape[1:3]), patch * self.view_pool
+
+    def _hide_view(self, images, cams):
+        """-> images and cams without the hidden views, and what the loss needs (None: nothing hidden)."""
+        counts = view_counts(cams)
+        hidden = self.hidden_view.choose(counts, self.training)
+        rows = (hidden >= 0).nonzero().flatten()
+        if not len(rows):
+            return images, cams, None
+        feats, (h, w), cell = self._cell_features(images[rows, hidden[rows]])
+        K, w2c = unpack_cams(cams[rows, hidden[rows]])
+        tokens, select = self.hidden_view.queries(cell_rays(K, w2c, h, w, cell), self.training)
+        full = tokens.new_zeros(len(counts), tokens.shape[1], tokens.shape[2])
+        full[rows] = tokens
+        mask = torch.zeros(len(counts), tokens.shape[1], dtype=torch.long, device=cams.device)
+        mask[rows] = 1
+        self._view_in = (full, mask)
+        images, cams = take_out(images, cams, counts, hidden)
+        return images, cams, {"rows": rows, "feats": feats, "select": select}
+
+    def _append_views(self, _module, args, kwargs):
+        """Forward pre-hook on the predictor: x (B, S + L, h) gets the view queries appended."""
+        if self._view_in is None:
+            return None
+        (tokens, extra_mask), self._view_in = self._view_in, None
+        x, mask, position = args[0], kwargs["attention_mask"], kwargs["position_ids"]
+        B, Q = tokens.shape[:2]
+        tokens = (tokens + self.modality_embed.weight[0]).to(x.dtype)
+        if position.dim() == 1:
+            position = position.unsqueeze(0).expand(B, -1)
+        self._view_out = Q
+        # position 0, as the scene tokens
+        return (torch.cat([x, tokens], dim=1),), {
+            **kwargs, "attention_mask": torch.cat([mask, extra_mask.to(mask.dtype)], dim=1),
+            "position_ids": torch.cat([position, position.new_zeros(B, Q)], dim=1)}
+
+    def _remove_views(self, _module, _args, _kwargs, out):
+        if not isinstance(self._view_out, int):
+            return None
+        Q = self._view_out
+        self._view_out = out[:, -Q:]
+        return out[:, :-Q]
+
+    def _view_terms(self, view) -> dict:
+        outputs, self._view_out = self._view_out, None
+        if view is None or outputs is None:
+            return self.hidden_view.zero()
+        return self.hidden_view.terms(outputs[view["rows"]], view["feats"], view["select"])
 
     def _append_answer(self, _module, args, kwargs):
         """Forward pre-hook on the predictor: x (B, S + L, h) gets the answer token appended."""
@@ -422,9 +510,14 @@ class ThreeDRAEJEPA(FusionGVJEPA):
         return torch.cat(parts)[inverse]
 
     def forward(self, images, cams, queries, targets=None, mode: str = "infonce", slots=None, ground=None):
+        view = None
+        if self.hidden_view is not None and (self.training or self.hide_in_eval):
+            images, cams, view = self._hide_view(images, cams)
         self._begin(images, cams, queries, slots)
         try:
             out = super().forward(images, cams, queries, targets, mode)
+            if self.hidden_view is not None:
+                out.update({f"view_{k}": v for k, v in self._view_terms(view).items()})
             if self.ground_head is not None:
                 out.update({f"ground_{k}": v for k, v in self._ground_loss(queries, ground).items()})
             if self.object_tokens is not None:
@@ -508,6 +601,6 @@ def build_model_from_config(cfg: dict) -> ThreeDRAEJEPA:
     factory = partial(ThreeDRAEJEPA, rae_cfg=cfg.get("rae"), slot_cfg=cfg.get("slots"),
                       numeric_cfg=cfg.get("numeric_head"), ground_cfg=cfg.get("ground"),
                       name_cfg=cfg.get("name_target"), scene_cfg=cfg.get("scene_negatives"),
-                      answer_cfg=cfg.get("answer_token"))
+                      answer_cfg=cfg.get("answer_token"), view_cfg=cfg.get("hidden_view"))
     with mock.patch.object(gvjepa, "FusionGVJEPA", factory):
         return _build_fusion_gv_model(cfg)
