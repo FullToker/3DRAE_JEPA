@@ -79,7 +79,10 @@ class DirectionHead(nn.Module):
 
     def __init__(self, dim: int, hidden: int = 512):
         super().__init__()
-        self.net = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, hidden), nn.GELU(), nn.Linear(hidden, len(ANSWERS)))
+        if hidden:
+            self.net = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, hidden), nn.GELU(), nn.Linear(hidden, len(ANSWERS)))
+        else:   # arm J: a linear head, the relation has to be computed before it
+            self.net = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, len(ANSWERS)))
 
     def forward(self, pooled: torch.Tensor) -> torch.Tensor:
         return self.net(pooled.float())

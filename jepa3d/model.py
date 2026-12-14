@@ -205,6 +205,10 @@ class ThreeDRAEJEPA(FusionGVJEPA):
             width = self.pred_proj.in_features
             self.answer_delta = torch.nn.Parameter(torch.zeros(width))
             self.answer_proj = torch.nn.Linear(width, self.pred_proj.out_features)
+            if answer_cfg.get("hidden"):   # E1, arm I: the projection of arm D's class head, to the embedding space
+                self.answer_proj = torch.nn.Sequential(
+                    torch.nn.LayerNorm(width), torch.nn.Linear(width, answer_cfg["hidden"]), torch.nn.GELU(),
+                    torch.nn.Linear(answer_cfg["hidden"], self.pred_proj.out_features))
             # with object placeholders the input is [scene, question, placeholders, answer token]: the
             # placeholders' hook appends first, and the answer token must be taken off first
             # E1, arm H: read "pooled" has no extra token; the short answer is read from the mean over the
@@ -243,7 +247,7 @@ class ThreeDRAEJEPA(FusionGVJEPA):
 
     def _answer(self):
         if self.answer_read == "pooled":
-            return self.answer_proj(self._pooled.to(self.answer_proj.weight.dtype))
+            return self.answer_proj(self._pooled.float())
         hidden, self._answer_hidden = self._answer_hidden, None
         return self.answer_proj(hidden)
 
