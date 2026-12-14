@@ -189,6 +189,9 @@ class ThreeDRAEJEPA(FusionGVJEPA):
             # placeholders' hook appends first, and the answer token must be taken off first
             self.predictor.register_forward_pre_hook(self._append_answer, with_kwargs=True)
             self.predictor.register_forward_hook(self._remove_answer, with_kwargs=True, prepend=True)
+        # "concat": one prediction, its first half from the pooled question tokens (pred_proj), its second
+        # half from the answer token (answer_proj); one target, one loss (objptr_cat_v1)
+        self.answer_concat = bool((answer_cfg or {}).get("enabled") and answer_cfg.get("concat"))
 
     def _append_answer(self, _module, args, kwargs):
         """Forward pre-hook on the predictor: x (B, S + L, h) gets the answer token appended."""
@@ -211,6 +214,11 @@ class ThreeDRAEJEPA(FusionGVJEPA):
     def _answer(self):
         hidden, self._answer_hidden = self._answer_hidden, None
         return self.answer_proj(hidden)
+
+    def _concat(self, pooled: torch.Tensor) -> torch.Tensor:
+        """pooled (B, D): pred_proj's output -> (B, D): its first half, then the second half of the answer token's."""
+        half = pooled.shape[-1] // 2
+        return torch.cat([pooled[:, :half], self._answer().to(pooled.dtype)[:, half:]], dim=-1)
 
     def _tap_ground(self, _module, _args, out):
         self._ground_hidden = out[0] if isinstance(out, tuple) else out
@@ -427,7 +435,9 @@ class ThreeDRAEJEPA(FusionGVJEPA):
                 out["numeric"] = self._numeric()
             if self.name_head is not None:
                 out["name_pred"] = self.name_head(self._pooled.float())
-            if self.answer_proj is not None:
+            if self.answer_concat:
+                out["pred"] = self._concat(out["pred"])
+            elif self.answer_proj is not None:
                 out["pred_short"] = self._answer()
             if self.scene_negatives and self.training and len(queries) > 1:
                 out["pred_neg"] = self._predict_other_scene(images, cams, queries, slots)
@@ -449,7 +459,9 @@ class ThreeDRAEJEPA(FusionGVJEPA):
                 self.numeric_output = self._numeric()
             if self.name_head is not None:
                 self.name_output = self.name_head(self._pooled.float())
-            if self.answer_proj is not None:
+            if self.answer_concat:   # the tools that read the answer token get the same vector
+                pred = self.answer_output = self._concat(pred)
+            elif self.answer_proj is not None:
                 self.answer_output = self._answer()
             return pred
         finally:

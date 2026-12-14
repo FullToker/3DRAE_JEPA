@@ -24,7 +24,7 @@ from torch.utils.data import ConcatDataset, DataLoader, Subset
 
 from jepa3d.paths import expand_paths  # noqa: F401  (sets sys.path for fusion_gv)
 from fusion_gv.gvjepa_trainer import GVJEPADataset
-from jepa3d.answer import short_answer
+from jepa3d.answer import original_answer, short_answer
 from jepa3d.balance import KINDS, answer_class, numeric_target, type_key
 from jepa3d.delex import delexicalize
 from jepa3d.ground import collate_ground, ground_of, load_objects
@@ -45,7 +45,8 @@ class PosedSparDataset(GVJEPADataset):
 
     def __init__(self, manifest_path, max_views: int | None = None, mask_key: str = "group_id",
                  num_negatives: int = 0, answer_weights: dict | None = None, delexicalize: float = 0.0,
-                 fixed: bool = False, ground_objects: str | None = None, short_answers: bool = False):
+                 fixed: bool = False, ground_objects: str | None = None, short_answers: bool = False,
+                 original_answers: bool = False):
         super().__init__(manifest_path, num_frames=None)
         self.max_views = max_views
         self.mask_key = mask_key
@@ -57,6 +58,8 @@ class PosedSparDataset(GVJEPADataset):
         self.objects = load_objects(ground_objects) if ground_objects else None
         # the answer in its short form with its own wrong answers (jepa3d/answer.py), for the answer token
         self.short_answers = short_answers
+        # the target is the dataset's own answer, short or a sentence (jepa3d/answer.py, original_answer)
+        self.original_answers = original_answers
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         row = self._read_row(idx)
@@ -66,7 +69,12 @@ class PosedSparDataset(GVJEPADataset):
             if rng.random() < self.delexicalize:
                 row = delexicalize(row, rng)
         n = len(row["images"]) if self.max_views is None else self.max_views
+        target, group = row["target"], row.get(self.mask_key)
         negatives = (row.get("negatives") or []) if self.num_negatives else []
+        if self.original_answers:
+            target, wrong, key = original_answer(row)
+            negatives = wrong if self.num_negatives else []
+            group = group if key is None else key
         if 0 < self.num_negatives < len(negatives):
             negatives = random.sample(negatives, self.num_negatives)
         short, short_negatives = (short_answer(row) if self.short_answers else None) or (None, [])
@@ -79,8 +87,8 @@ class PosedSparDataset(GVJEPADataset):
             "intrinsics": row["intrinsics"][:n],
             "c2w": row["c2w"][:n],
             "query": row.get("query", ""),
-            "target": row["target"],
-            "group_id": row.get(self.mask_key),
+            "target": target,
+            "group_id": group,
             "negatives": negatives,
             "weight": weight,
             "row": row,
@@ -165,7 +173,8 @@ def build_loader(manifests, cfg: dict, batch_size: int, train: bool = True, limi
     share = dcfg.get("delexicalize", 0.0) if train else dcfg.get("delexicalize_eval", 0.0)
     datasets = [PosedSparDataset(p, dcfg.get("max_views"), dcfg.get("mask_key", "group_id"), k, weights, share,
                                  fixed=not train, ground_objects=dcfg.get("ground_objects"),
-                                 short_answers=dcfg.get("short_answers", False)) for p in manifests]
+                                 short_answers=dcfg.get("short_answers", False),
+                                 original_answers=dcfg.get("original_answers", False)) for p in manifests]
     ds = datasets[0] if len(datasets) == 1 else ConcatDataset(datasets)
     if limit:
         ds = Subset(ds, range(min(limit, len(ds))))

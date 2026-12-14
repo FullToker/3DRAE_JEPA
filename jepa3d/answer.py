@@ -43,3 +43,22 @@ def short_answer(row: dict) -> tuple[str, list] | None:
     if key.startswith("area:"):
         return f"{key.split(':')[1]} square meters", []
     return None
+
+
+def original_answer(row: dict) -> tuple[str, list, str | None]:
+    """The answer as the dataset gave it, before it was written out as a sentence (config
+    "data.original_answers"): -> (answer, wrong answers to the same question, mask key).
+
+        VSI-590K   the option's text or the number with its unit ("target_short": "front-left", "chair",
+                   "2.01 meters"); wrong answers: the row's other options (none for a numeric answer).
+                   Mask key: the answer itself, so that two rows with the answer "left" are not each
+                   other's negatives.
+        SPAR       its answer is a sentence already ("target"); wrong answers: the row's "negatives".
+                   Mask key None: the manifest's own key stays.
+    """
+    short = row.get("target_short")
+    if short is None:
+        return row["target"], list(row.get("negatives") or []), None
+    options = list(dict.fromkeys(row.get("options") or []))
+    wrong = [o for o in options if o != short] if short in options else []
+    return str(short), wrong, f"answer:{str(short).strip().lower()}"
