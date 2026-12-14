@@ -196,6 +196,7 @@ class ThreeDRAEJEPA(FusionGVJEPA):
             layer.register_forward_hook(self._tap_ground)
 
         self.answer_proj = None
+        self.answer_read = "token"
         self.answer_output = None
         self._answer_hidden = None
         if (answer_cfg or {}).get("enabled"):
@@ -206,8 +207,15 @@ class ThreeDRAEJEPA(FusionGVJEPA):
             self.answer_proj = torch.nn.Linear(width, self.pred_proj.out_features)
             # with object placeholders the input is [scene, question, placeholders, answer token]: the
             # placeholders' hook appends first, and the answer token must be taken off first
-            self.predictor.register_forward_pre_hook(self._append_answer, with_kwargs=True)
-            self.predictor.register_forward_hook(self._remove_answer, with_kwargs=True, prepend=True)
+            # E1, arm H: read "pooled" has no extra token; the short answer is read from the mean over the
+            # question tokens (the input of pred_proj), through answer_proj
+            self.answer_read = answer_cfg.get("read", "token")
+            if self.answer_read == "pooled":
+                if self.numeric_head is None and self.name_head is None and self.direction_head is None:
+                    self.pred_proj.register_forward_pre_hook(lambda _m, args: setattr(self, "_pooled", args[0]))
+            else:
+                self.predictor.register_forward_pre_hook(self._append_answer, with_kwargs=True)
+                self.predictor.register_forward_hook(self._remove_answer, with_kwargs=True, prepend=True)
         if self.direction_head is not None and self.direction_read == "answer" and self.answer_proj is None:
             raise ValueError("direction_head.read: answer needs answer_token.enabled")
         # E1, arm G: the direction answers' target vectors are free parameters, not the Y-encoder's output
@@ -234,6 +242,8 @@ class ThreeDRAEJEPA(FusionGVJEPA):
         return out[:, :-1]
 
     def _answer(self):
+        if self.answer_read == "pooled":
+            return self.answer_proj(self._pooled.to(self.answer_proj.weight.dtype))
         hidden, self._answer_hidden = self._answer_hidden, None
         return self.answer_proj(hidden)
 
@@ -387,7 +397,7 @@ class ThreeDRAEJEPA(FusionGVJEPA):
             return
         rows, column, count = self._layout
         hidden = out[0] if isinstance(out, tuple) else out
-        end = hidden.shape[1] - (self.answer_proj is not None)   # inside the predictor the answer token is last
+        end = hidden.shape[1] - (self.answer_proj is not None and self.answer_read == "token")   # the answer token is last
         self._taps[layer] = hidden[:, end - count:end][rows, column]
 
     def _pool_pointers(self, _module, args):
