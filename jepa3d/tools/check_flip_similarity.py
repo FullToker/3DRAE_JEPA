@@ -21,9 +21,15 @@ Part 3, single tokens instead of the mean over the sentence. Built sentences: th
 the relation word alone ("left"), against the relation word of the flipped sentence ("right",
 same objects) and against the same word in sentences about other objects. Training data: the
 tokens that differ between a target and its wrong answer, against the tokens they share.
+
+Part 4, short answers (the answer token's targets, jepa3d/answer.py). Fixed pairs of answers that
+exclude each other ("left" / "right", "front-left" / "back-left", "more" / "fewer"), with two object
+names as the reference for "two different answers"; and the training data as in Part 2, with each
+row's short answer against its own wrong short answers.
 """
 
 import argparse
+import sys
 import difflib
 import json
 import random
@@ -33,6 +39,8 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from transformers import AutoModel, AutoTokenizer
 
 OBJECTS = ["chair", "table", "sofa", "bed", "lamp", "door", "window", "desk", "monitor", "bookshelf",
@@ -59,6 +67,12 @@ KEYWORD = {"is to the left of": "left", "is located on the left side of": "left"
 WORD_KINDS = ["flip", "converse", "paraphrase", "other object", "other pair"]
 KINDS = ["paraphrase", "converse", "flip", "swap", "other axis", "other object", "unrelated"]
 SAME, OPPOSITE = ["paraphrase", "converse"], ["flip", "swap"]
+# short answers that exclude each other (VSI-590K's options)
+SHORT_PAIRS = [("left", "right"), ("left", "back"), ("right", "back"),
+               ("front-left", "front-right"), ("back-left", "back-right"),
+               ("front-left", "back-left"), ("front-right", "back-right"),
+               ("front-left", "back-right"), ("front-right", "back-left"),
+               ("more", "fewer"), ("more", "equal number"), ("fewer", "equal number")]
 
 
 def built_sentences(count, seed):
@@ -242,12 +256,35 @@ def built_part(encoder, rows):
     return out
 
 
-def data_part(encoder, manifest, per_type, seed):
-    """Each target against its own wrong answers and against another row's target."""
+def short_part(encoder):
+    """Cosine of each fixed pair of short answers, and of pairs of object names for reference."""
+    texts = [t for pair in SHORT_PAIRS for t in pair] + OBJECTS
+    out = {}
+    for space, vectors in zip(("pooled", "projected"), encoder(texts)):
+        if vectors is None:
+            continue
+        vectors = vectors.cpu()
+        pairs = vectors[:2 * len(SHORT_PAIRS)].view(len(SHORT_PAIRS), 2, -1)
+        names = vectors[2 * len(SHORT_PAIRS):]
+        among = (names @ names.T)[~torch.eye(len(names), dtype=torch.bool)]
+        out[space] = {"pairs": {f"{a} / {b}": round(float((v[0] * v[1]).sum()), 4) for (a, b), v in zip(SHORT_PAIRS, pairs)},
+                      "object_names": {"mean": round(among.mean().item(), 4), "max": round(among.max().item(), 4)}}
+    return out
+
+
+def data_part(encoder, manifest, per_type, seed, short=False):
+    """Each target against its own wrong answers and against another row's target.
+    short: the rows' short answers and wrong short answers (jepa3d.answer.short_answer) instead."""
+    from jepa3d.answer import short_answer
     rng = random.Random(seed)
     by_type = defaultdict(list)
     for line in open(manifest):
         row = json.loads(line)
+        if short:
+            pair = short_answer(row)
+            if pair and pair[1]:
+                by_type[row["question_type"]].append((pair[0], list(pair[1])))
+            continue
         negatives = row.get("negatives") or []
         if isinstance(negatives, str):
             continue
@@ -301,7 +338,11 @@ def main():
         built = built_part(encoder, rows)
         data, examples = data_part(encoder, args.manifest, args.per_type, args.seed)
         words, changed = word_part(encoder, rows), changed_part(encoder, args.manifest, args.per_type, args.seed)
-        result["encoders"][label] = {"built": built, "data": data, "words": words, "changed": changed}
+        short_data, short_examples = data_part(encoder, args.manifest, args.per_type, args.seed, short=True)
+        short = short_part(encoder)
+        result["encoders"][label] = {"built": built, "data": data, "words": words, "changed": changed,
+                                     "short": short, "short_data": short_data}
+        result["short_examples"] = short_examples
         result["data_examples"] = examples
         print(f"\n===== {label} =====")
         print(json.dumps(built, indent=1))
@@ -309,6 +350,9 @@ def main():
         print("----- single tokens -----")
         print(json.dumps(words, indent=1))
         print(json.dumps(changed, indent=1))
+        print("----- short answers -----")
+        print(json.dumps(short, indent=1))
+        print(json.dumps(short_data, indent=1))
         del encoder
         torch.cuda.empty_cache()
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
