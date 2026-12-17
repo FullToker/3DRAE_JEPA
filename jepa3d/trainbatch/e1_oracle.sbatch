@@ -106,6 +106,10 @@ eval)
 probe)
     $SIF python3 jepa3d/tools/oracle_probe.py --config "$CONFIG" --output "$EXP/probe/results/probe.json"
     ;;
+split)   # front / back and left / right separately, RUNS="<run folder> ..." (jepa3d/tools/oracle_split.py)
+    $SIF python3 jepa3d/tools/oracle_split.py --holdout "$DATA/holdout_f8.jsonl" --output "$EXP/split/results/split.json" \
+        --run $(for r in $RUNS; do echo "$r=jepa3d/configs/e1_oracle_$r.yaml=$EXP/$r/ckpt/final.pt"; done)
+    ;;
 *)
     echo "unknown MODE=$MODE" >&2
     exit 1
