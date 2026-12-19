@@ -25,7 +25,7 @@ from jepa3d.paths import expand_paths  # noqa: F401  (sets sys.path for fusion_g
 from fusion_gv.infer_gvjepa import _load_checkpoint, _score_candidate_batch
 from jepa3d.data import build_loader
 from jepa3d.model import build_model_from_config
-from jepa3d.tools.blind_check import _candidates, slots_of
+from jepa3d.tools.blind_check import _candidates, set_mode, slots_of
 from jepa3d.train import load_config
 
 
@@ -103,6 +103,7 @@ def main() -> None:
               "parameters": parameters(model)}   # before eval(): requires_grad as in training
     _load_checkpoint(model, args.checkpoint)
     model.to(device).eval()
+    set_mode(model, "real")   # the evaluation's own path with the real scene
     result["weights_memory_gb"] = torch.cuda.memory_allocated(device) / 2 ** 30
     result["inference"] = []
     with torch.no_grad():
