@@ -60,7 +60,10 @@ def main() -> None:
                         help="repeat one batch (train.batch_size samples) for --overfit-steps steps")
     parser.add_argument("--overfit-steps", type=int, default=200)
     parser.add_argument("--output-dir")
-    parser.add_argument("--train-manifest", nargs="+", help="replaces data.train_manifests (smoke runs)")
+    parser.add_argument("--train-manifest", nargs="+",
+                        help="replaces data.train_manifests (smoke runs, runs on a part of the scenes)")
+    parser.add_argument("--seed", type=int, help="replaces train.seed (repeats of a run)")
+    parser.add_argument("--run-name", help="replaces mlflow.run_name")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -69,6 +72,10 @@ def main() -> None:
         tcfg["output_dir"] = args.output_dir
     if args.train_manifest:
         cfg["data"]["train_manifests"] = args.train_manifest
+    if args.seed is not None:
+        tcfg["seed"] = args.seed
+    if args.run_name and cfg.get("mlflow"):
+        cfg["mlflow"]["run_name"] = args.run_name
 
     precision = tcfg.get("precision", "bf16")
     accelerator = Accelerator(

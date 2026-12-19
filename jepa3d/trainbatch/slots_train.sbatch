@@ -47,7 +47,14 @@ ROOT="/glob/g01-cache/pf/Yushuo/3DRAE_JEPA"
 VJEPA="/glob/g01-cache/pf/Yushuo/vjepa201"
 CONTAINER="/glob/g01-cache/pf/Yushuo/container/vjepa21v2.sif"
 NAME=${NAME:-slots_v1}   # slots_v1 | slots_v2 (give sbatch --output and --error in its logs folder)
-EXP="$ROOT/experiments/$NAME"
+# RUN=<folder>: the experiment's folder, if not the config's name (repeats and variants of one config).
+#   SEED=<n> replaces train.seed; TRAIN_MANIFEST=<jsonl> replaces the training manifest in train mode too
+#   (a part of the scenes, jepa3d/tools/subsample_scenes.py):
+#       sbatch --job-name=objptr_ans_v1_s1 --output=<logs>/%x_%j.out --error=<logs>/%x_%j.err \
+#           --export=ALL,NAME=objptr_ans_v1,RUN=objptr_ans_v1_s1,SEED=1,DATA=experiments/objptr_v1/data,EVAL_DATA=experiments/scneg_v1/data,CODE=<worktree> \
+#           jepa3d/trainbatch/slots_train.sbatch
+RUN=${RUN:-$NAME}
+EXP="$ROOT/experiments/$RUN"
 CONFIG="jepa3d/configs/$NAME.yaml"
 DATA=${DATA:-$EXP/data}   # manifests with slots; an experiment that reuses another one's passes DATA=experiments/<other>/data
 case "$DATA" in /*) ;; *) DATA="$ROOT/$DATA" ;; esac
@@ -114,7 +121,9 @@ overfit)
     ;;
 train)
     echo "[train] start $(date)"
-    $SIF accelerate launch --multi_gpu --num_processes "$NUM_GPUS" jepa3d/train.py --config "$CONFIG"
+    $SIF accelerate launch --multi_gpu --num_processes "$NUM_GPUS" jepa3d/train.py --config "$CONFIG" \
+        --output-dir "$EXP/ckpt" --run-name "$RUN" ${SEED:+--seed "$SEED"} \
+        ${TRAIN_MANIFEST:+--train-manifest "$TRAIN_MANIFEST"}
     echo "[train] done $(date)"
     run_eval "$EXP/ckpt/final.pt" "$EXP/results/eval_final.json"
     if [ -n "${DELEX_EVAL:-}" ]; then
