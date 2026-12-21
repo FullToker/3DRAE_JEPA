@@ -399,6 +399,20 @@ class ThreeDRAEJEPA(FusionGVJEPA):
         device = self._token_outputs.device
         return self.object_tokens.loss(self._token_outputs, slots["pos"][:, 0].to(device), slots["scale"].to(device))
 
+    def freeze_target(self) -> None:
+        """Keep the target side as it is at the start: the Y-encoder and y_proj get no updates, so the
+        distances between target texts (e.g. "left" and "right") cannot shrink during training."""
+        self.y_encoder.requires_grad_(False)
+        self.y_proj.requires_grad_(False)
+        self._target_frozen = True
+        self.y_encoder.eval()
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if getattr(self, "_target_frozen", False):
+            self.y_encoder.eval()   # no dropout in a frozen encoder
+        return self
+
     def encode_target(self, targets, device):
         """With the answer token the Y-encoder sees sentences and short answers together. Encoded in
         groups of similar length, a short answer is not padded to the length of a sentence (the mean

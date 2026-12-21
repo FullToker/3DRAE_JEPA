@@ -64,6 +64,8 @@ def main() -> None:
                         help="replaces data.train_manifests (smoke runs, runs on a part of the scenes)")
     parser.add_argument("--seed", type=int, help="replaces train.seed (repeats of a run)")
     parser.add_argument("--run-name", help="replaces mlflow.run_name")
+    parser.add_argument("--freeze-target", action="store_true",
+                        help="no updates of the Y-encoder and y_proj (ThreeDRAEJEPA.freeze_target)")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -89,6 +91,8 @@ def main() -> None:
     if cfg.get("init_vljepa_ckpt"):
         from fusion_gv.load_vljepa_init import load_predictor_and_y_encoder_from_vljepa
         load_predictor_and_y_encoder_from_vljepa(model, cfg["init_vljepa_ckpt"], load_vis_proj=False)
+    if args.freeze_target:   # after the warm start: the loaded target side is the one that is kept
+        model.freeze_target()
 
     if accelerator.is_main_process:
         trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
