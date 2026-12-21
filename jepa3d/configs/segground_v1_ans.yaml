@@ -1,0 +1,116 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# segground_v1_ans: dinotxt_ans_v1 + segmentation head trained on referring expressions
+# ──────────────────────────────────────────────────────────────────────────────
+#
+# The predictor's output at the cell tokens (8 x 11 per view) already has a spatial layout, so the
+# head needs no skip connection from the encoder. The prediction vector (mean output over the
+# expression's tokens) reads the cell outputs through two cross-attention blocks, then a mask
+# vector from it is compared with every cell: one logit per cell (jepa3d/seg.py). The attention
+# scores themselves are not trained on. Target: centre Gaussian of the object's projected 2D box,
+# focal loss, as in fusion_gv's grounding.
+# Data: EmbodiedScan referring expressions on ScanNet (experiments/segground_v1/data), every 5th step.
+#
+# No object placeholders: the head is the only grounding supervision. Compare with dinotxt_ans_v1.
+#
+# Run: NAME=segground_v1_ans DATA=experiments/objptr_v1/data EVAL_DATA=experiments/scneg_v1/data
+# SEG_EVAL=experiments/segground_v1/data/ground_holdout.jsonl with jepa3d/trainbatch/slots_train.sbatch.
+# ──────────────────────────────────────────────────────────────────────────────
+
+init_vljepa_ckpt: ${VJEPA_ROOT}/ckpts/open_vljepa/best.pt
+
+rae:
+  encoder: dinotxt   # jepa3d/x_encoder_dinotxt.py
+  pool: 2            # patches averaged per side: 16 x 22 -> 8 x 11 tokens per view
+  max_views: 32
+
+answer_token:
+  enabled: true
+
+seg:
+  enabled: true     # jepa3d/seg.py
+  hidden: 512
+  layers: 2         # cross-attention blocks: the prediction vector reads the cell outputs
+  heads: 8
+  embed: 256        # width of the mask vector and of the cell embeddings it is compared with
+
+fusion:
+  x_encoder_type: 3drae
+  x_encoder_output_dim: 768
+
+model:
+  query_model_name: meta-llama/Llama-3.2-1B
+  predictor_llama_layers: 8
+  max_query_tokens: 256
+  y_encoder_name: google/embeddinggemma-300m
+  max_target_tokens: 256
+  shared_embed_dim: 1536
+  y_encoder_lr_multiplier: 0.05
+  hf_cache_dir: ${VJEPA_ROOT}/ckpts
+
+data:
+  train_manifests:
+    - ${RAE_ROOT}/experiments/objptr_v1/data/train_f8.jsonl
+  val_manifests:
+    - ${RAE_ROOT}/experiments/objptr_v1/data/holdout_f8.jsonl   # shuffled, all rows have negatives
+  # referring expressions with the object's 2D box per view (jepa3d/tools/make_seg_manifest.py)
+  seg_manifests:
+    - ${RAE_ROOT}/experiments/segground_v1/data/ground_train.jsonl
+  seg_val_manifests:
+    - ${RAE_ROOT}/experiments/segground_v1/data/ground_holdout.jsonl   # rooms of the holdout: not trained on
+  seg_num_workers: 4
+  mask_key: answer_key   # InfoNCE: equal answer_key pairs are masked
+  short_answers: true    # the short form of each answer and its wrong answers (jepa3d/answer.py)
+  num_negatives: 3       # wrong answers per row in training (4-way choice); validation scores all
+  image_size: [224, 308]    # (H, W), multiple of 14, ScanNet aspect, as 3DRAE's ScanNet examples
+  num_workers: 8
+  val_num_workers: 2
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2
+
+train:
+  seed: 42
+  device: cuda
+  precision: bf16
+  output_dir: ${RAE_ROOT}/experiments/segground_v1_ans/ckpt
+
+  batch_size: 32
+  gradient_accumulation_steps: 4
+  # Every 5th step is a batch of referring expressions (seg_ratio), so 8588 steps hold the same
+  # 6870 question steps as objptr_ans_v1 (6870 * 32 * 3 = 660k rows = about 1 epoch of train_f8.jsonl)
+  # plus 1718 expression steps (1718 * 32 * 3 = 165k rows). 2147 optimizer updates.
+  max_steps: 8588
+  seg_ratio: 5       # as fusion_gv's grounding (batch_ratio 5)
+  seg_weight: 1.0    # times the focal loss (alpha 2, beta 4), not rescaled; fusion_gv used 0.1 x loss / its running mean
+  seg_batch_size: 32
+  hard_weight: 1.0
+  answer_weight: 1.0    # the answer token's two terms against the sentence's two terms
+
+  clip_grad_norm: 1.0
+  log_every: 50
+  save_every: 0      # final.pt only (~14 GB)
+  val_every: 500
+  val_max_batches: 60   # 1920 holdout rows
+  val_batch_size: 32
+
+  learning_rate: 1.0e-4
+  min_lr: 1.0e-5
+  warmup_steps: 200   # optimizer updates
+  weight_decay: 0.01
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  adam_eps: 1.0e-8
+  scheduler: cosine
+  temperature: 0.07
+
+mlflow:
+  enabled: true
+  env_file: ${VJEPA_ROOT}/.env/mlflow.env
+  tracking_uri: "file:///glob/g01-cache/pf/Yushuo/mlruns"
+  experiment_name: vljepa_sft_from_ckpt
+  run_name: segground_v1_ans
+  log_params: true
+  tags:
+    project: vljepa-3drae
+    variant: dinotxt-patches-704
+    data: vsi590k-spar-f8-hardneg-ground-visible

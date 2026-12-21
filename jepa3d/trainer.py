@@ -46,6 +46,11 @@ pointer (models with object pointers, jepa3d/pointer.py): pointer_weight times
 the pointing loss, summed over the supervised layers. Per layer k the log gets
 ptr_l<k>_loss, ptr_l<k>_acc (best cell on the object) and ptr_l<k>_error_m
 (mean), with ptr_init_acc / ptr_raw_acc for the untrained choice.
+
+seg (models with a segmentation head, jepa3d/seg.py; data.seg_manifests): every seg_ratio-th step is a
+batch of referring expressions instead of questions (the base trainer's grounding step), with
+seg_weight times the focal loss of the head's cell logits. seg_loss and seg_hit (best cell in the
+object's box) are logged; validation adds val_seg_hit and val_seg_chance on data.seg_val_manifests.
 """
 
 import json
@@ -57,6 +62,7 @@ import torch.nn.functional as F
 
 from jepa3d.paths import expand_paths  # noqa: F401  (sets sys.path for fusion_gv)
 from jepa3d.names import name_terms
+from jepa3d.seg import focal_loss, hits as seg_hits
 from fusion_gv.gvjepa_trainer import (
     GVJEPATrainer,
     _world_size,
@@ -134,8 +140,11 @@ def pointer_sums(terms: dict) -> dict:
 class HardNegTrainer(GVJEPATrainer):
     def __init__(self, *args, hard_weight: float = 1.0, slot_weight: float = 1.0, numeric_weight: float = 1.0,
                  ground_weight: float = 1.0, name_weight: float = 1.0, pointer_weight: float = 1.0,
-                 scene_weight: float = 1.0, answer_weight: float = 1.0, **kwargs):
+                 scene_weight: float = 1.0, answer_weight: float = 1.0, seg_weight: float = 1.0,
+                 seg_val_loader=None, **kwargs):
         super().__init__(*args, **kwargs)
+        self.seg_weight = seg_weight
+        self.seg_val_loader = seg_val_loader
         self.hard_weight = hard_weight
         self.slot_weight = slot_weight
         self.numeric_weight = numeric_weight
@@ -193,6 +202,28 @@ class HardNegTrainer(GVJEPATrainer):
         slot = torch.tensor([k for ns in negatives for k in range(len(ns))], device=device)
         logits, rows = hard_logits(pred, target, out["target"][B:B + len(flat)], owner, slot, self.temperature)
         return pred, target, logits, rows
+
+    def _seg_terms(self, model, batch):
+        """-> (focal loss, jepa3d.seg.hits of the batch)."""
+        device = self.accelerator.device
+        out = model(batch["images_vggt"].to(device, non_blocking=True),
+                    batch["images_jepa"].to(device, non_blocking=True), batch["query"], mode="seg")
+        logits = out["seg_logits"].float()
+        heat, inside = batch["heat"].to(device), batch["inside"].to(device)
+        valid = batch["images_jepa"][..., :9].abs().sum(-1).to(device) > 0   # padded views have K = 0
+        return focal_loss(logits, heat, valid, self.focal_alpha, self.focal_beta), seg_hits(logits, inside, valid)
+
+    def _grounding_step(self, batch: dict):
+        """The base trainer's grounding step for the segmentation head: -> (loss, its value, its value)."""
+        with self.accelerator.autocast():
+            seg, scores = self._seg_terms(self.model, batch)
+            loss = self.seg_weight * seg / self.grad_accum_steps
+        rows = int(scores["has"].sum())
+        self._sums["seg_loss"] += seg.item() * rows
+        self._sums["seg_hit"] += scores["hit"][scores["has"]].sum().item()
+        self._sums["seg_rows"] += rows
+        self._count_step()
+        return loss, seg.item(), seg.item()
 
     def _scene_terms(self, pred, target, rows):
         """-> (loss, share of rows whose real scene is closer to the answer, rows used). Row i's other scene
@@ -298,12 +329,17 @@ class HardNegTrainer(GVJEPATrainer):
         self._sums["hard_acc"] += acc * rows
         self._sums["hard_rows"] += rows
         self._sums["rows"] += B
+        self._count_step()
+        return loss, infonce.item()
+
+    def _count_step(self) -> None:
+        """One more step (questions or referring expressions); every log_every steps the sums go to the log."""
         self._steps += 1
         if self._steps % self.log_every == 0:
             n = max(self._sums["hard_rows"], 1)
             self._log({"step": self._steps, "hard_loss": self._sums["hard_loss"] / n,
                        "hard_acc": self._sums["hard_acc"] / n,
-                       "hard_rows": self._sums["hard_rows"] / self._sums["rows"],
+                       "hard_rows": self._sums["hard_rows"] / max(self._sums["rows"], 1),
                        **{k: v / self.log_every for k, v in self._sums.items() if k.startswith("slot_")},
                        **({k: self._sums[k] / max(self._sums["ground_names"], 1)
                            for k in ("ground_loss", "ground_acc", "ground_error_m")} if self._ground is not None else {}),
@@ -318,9 +354,10 @@ class HardNegTrainer(GVJEPATrainer):
                        **({"short_loss": self._sums["short_loss"] / self._sums["short_rows"],
                            "short_hard_loss": self._sums["short_hard_loss"] / max(self._sums["short_hard_rows"], 1),
                            "short_hard_acc": self._sums["short_hard_acc"] / max(self._sums["short_hard_rows"], 1)}
-                          if self._sums["short_rows"] else {})}, "train")
+                          if self._sums["short_rows"] else {}),
+                       **({k: self._sums[k] / self._sums["seg_rows"] for k in ("seg_loss", "seg_hit")}
+                          if self._sums["seg_rows"] else {})}, "train")
             self._sums.clear()
-        return loss, infonce.item()
 
     def _log(self, entry: dict, prefix: str) -> None:
         """This rank's numbers only (rank 0), like the base trainer's train log.
@@ -372,6 +409,14 @@ class HardNegTrainer(GVJEPATrainer):
             for r, hit in zip(rows.tolist(), (logits.argmax(1) == 0).tolist()):
                 hits["val_hard_acc"].append(hit)
                 hits[f"val_hard_acc_type/{batch['rows'][r].get('question_type')}"].append(hit)
+        for i, batch in enumerate(self.seg_val_loader or []):
+            if i >= self.val_max_batches:
+                break
+            with self.accelerator.autocast():
+                seg, scores = self._seg_terms(model, batch)
+            hits["val_seg_loss"].append(seg.item())
+            for key in ("hit", "chance", "view_hit"):
+                hits[f"val_seg_{key}"] += scores[key][scores["has"]].tolist()
         model.train()
         self._log({"step": self._steps, **{k: sum(v) / len(v) for k, v in sorted(hits.items()) if v},
                    **{f"val_{k}": v / max(sums["ptr_names"], 1) for k, v in sorted(sums.items()) if k != "ptr_names"}},

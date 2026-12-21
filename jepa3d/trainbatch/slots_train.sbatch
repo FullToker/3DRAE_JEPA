@@ -70,6 +70,10 @@ case "$EVAL_DATA" in /*) ;; *) EVAL_DATA="$ROOT/$EVAL_DATA" ;; esac
 # MODES="<mode> ...": only these visual inputs / controls; SUFFIX=<text>: appended to the eval file's name
 #   (MODE=eval of an old checkpoint with a new control must not overwrite its eval_final.json)
 # NUMERIC="<jsonl> ..." WEIGHTS=<json of jepa3d/balance.py>: numeric questions for models with a numeric head
+# SEG_EVAL=<jsonl of jepa3d/tools/make_seg_manifest.py>: models with a segmentation head (jepa3d/seg.py);
+#   overfit mode takes its expression batch from the config and scores 64 rows of this file, train and
+#   eval mode score the whole file -> results/seg_<ckpt>.json
+case "${SEG_EVAL:-/}" in /*) ;; *) SEG_EVAL="$ROOT/$SEG_EVAL" ;; esac
 
 cd "$CODE"
 [ -e checkpoints ] || ln -s "$ROOT/checkpoints" checkpoints   # 3DRAE and dino.txt weights, not tracked
@@ -110,12 +114,21 @@ run_eval() {   # <checkpoint> <output json> [extra eval_holdout.py args]
         --output "$out" "$@"
 }
 
+run_seg_eval() {   # <checkpoint> <output json> [extra eval_seg.py args]
+    [ -n "${SEG_EVAL:-}" ] || return 0
+    local ckpt=$1 out=$2
+    shift 2
+    $SIF python3 jepa3d/tools/eval_seg.py --config "$CONFIG" --checkpoint "$ckpt" --manifest "$SEG_EVAL" \
+        --output "$out" "$@"
+}
+
 case "$MODE" in
 overfit)
     $SIF accelerate launch --num_processes 1 jepa3d/train.py --config "$CONFIG" \
         --overfit --overfit-steps "$OVERFIT_STEPS" --output-dir "$EXP/ckpt_overfit" \
         ${TRAIN_MANIFEST:+--train-manifest "$TRAIN_MANIFEST"}
     run_eval "$EXP/ckpt_overfit/final.pt" "$EXP/results/eval_overfit_plumbing.json" --limit 64
+    run_seg_eval "$EXP/ckpt_overfit/final.pt" "$EXP/results/seg_overfit_plumbing.json" --limit 64
     rm "$EXP/ckpt_overfit/final.pt"
     tail -n 3 "$EXP/ckpt_overfit/train_log.jsonl" "$EXP/ckpt_overfit/hardneg_log.jsonl"
     ;;
@@ -126,6 +139,7 @@ train)
         ${TRAIN_MANIFEST:+--train-manifest "$TRAIN_MANIFEST"}
     echo "[train] done $(date)"
     run_eval "$EXP/ckpt/final.pt" "$EXP/results/eval_final.json"
+    run_seg_eval "$EXP/ckpt/final.pt" "$EXP/results/seg_final.json"
     if [ -n "${DELEX_EVAL:-}" ]; then
         run_eval "$EXP/ckpt/final.pt" "$EXP/results/eval_final_delex.json" --delexicalize
     fi
@@ -141,6 +155,7 @@ eval)
     else
         run_eval "$CHECKPOINT" "$EXP/results/eval_$(basename "$CHECKPOINT" .pt)${SUFFIX:-}.json"
     fi
+    run_seg_eval "$CHECKPOINT" "$EXP/results/seg_$(basename "$CHECKPOINT" .pt)${SUFFIX:-}.json"
     ;;
 diagnose)
     CHECKPOINT=${CHECKPOINT:-$EXP/ckpt/final.pt}

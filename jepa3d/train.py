@@ -26,6 +26,7 @@ from fusion_gv.gvjepa_trainer import GVJEPATrainer, build_optimizer_and_schedule
 from fusion_gv.mlflow_utils import start_mlflow_run
 from jepa3d.data import build_loader
 from jepa3d.model import build_model_from_config
+from jepa3d.seg import build_seg_loader
 from jepa3d.trainer import HardNegTrainer
 
 
@@ -101,14 +102,25 @@ def main() -> None:
         build_loader(val_manifests, cfg, tcfg.get("val_batch_size", tcfg["batch_size"]), train=False)
         if val_manifests else None
     )
+    # referring expressions for the segmentation head (jepa3d/seg.py): every train.seg_ratio-th step
+    seg_manifests = cfg["data"].get("seg_manifests")
+    seg_loader = build_seg_loader(seg_manifests, cfg, tcfg.get("seg_batch_size", tcfg["batch_size"])) \
+        if seg_manifests else None
+    seg_val = cfg["data"].get("seg_val_manifests")
+    seg_val_loader = build_seg_loader(seg_val, cfg, tcfg.get("val_batch_size", tcfg["batch_size"]), train=False) \
+        if seg_val else None
     if args.overfit:
         tcfg["scheduler"] = "constant"   # a discarded warmup schedule would leave lr at its first value
     optimizer, scheduler = build_optimizer_and_scheduler_from_config(model, cfg)
     # Scheduler deliberately not prepared: it steps once per optimizer update on every rank.
     model, optimizer, loader = accelerator.prepare(model, optimizer, loader)
+    if seg_loader is not None:
+        seg_loader = accelerator.prepare(seg_loader)
 
     if args.overfit:
         loader = _repeat_first_batch(loader)
+        seg_loader = _repeat_first_batch(seg_loader) if seg_loader is not None else None
+        seg_val_loader = None
         tcfg.update(max_steps=args.overfit_steps, log_every=10, save_every=0,
                     gradient_accumulation_steps=1)
         scheduler = None
@@ -134,7 +146,11 @@ def main() -> None:
                                                  "name_weight": tcfg.get("name_weight", 1.0),
                                                  "pointer_weight": tcfg.get("pointer_weight", 1.0),
                                                  "scene_weight": tcfg.get("scene_weight", 1.0),
-                                                 "answer_weight": tcfg.get("answer_weight", 1.0)}
+                                                 "answer_weight": tcfg.get("answer_weight", 1.0),
+                                                 "seg_weight": tcfg.get("seg_weight", 1.0),
+                                                 "seg_val_loader": seg_val_loader,
+                                                 "grounding_loader": seg_loader,
+                                                 "grounding_ratio": tcfg.get("seg_ratio", 5)}
         else:
             trainer_cls, extra = GVJEPATrainer, {}
         trainer_cls(

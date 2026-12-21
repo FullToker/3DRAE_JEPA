@@ -1,0 +1,96 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# dinotxt_ans_v1: dino.txt X-encoder + answer token, no object placeholders
+# ──────────────────────────────────────────────────────────────────────────────
+#
+# Why: the model without placeholders that has cell tokens (dino.txt) and an answer token was never
+# trained: dinotxt_enc_v1 has no answer token, anstok_v1 has the 3DRAE encoder, objptr_ans_v1 has
+# placeholders. It is the reference for segground_v1_ans (this model + segmentation head).
+# = objptr_ans_v1 without slots / pointing loss; same manifests, steps, schedule, seed.
+#
+# Run: NAME=dinotxt_ans_v1 DATA=experiments/objptr_v1/data EVAL_DATA=experiments/scneg_v1/data
+# with jepa3d/trainbatch/slots_train.sbatch. Everything lives in experiments/dinotxt_ans_v1/.
+# ──────────────────────────────────────────────────────────────────────────────
+
+init_vljepa_ckpt: ${VJEPA_ROOT}/ckpts/open_vljepa/best.pt
+
+rae:
+  encoder: dinotxt   # jepa3d/x_encoder_dinotxt.py
+  pool: 2            # patches averaged per side: 16 x 22 -> 8 x 11 tokens per view
+  max_views: 32
+
+answer_token:
+  enabled: true
+
+fusion:
+  x_encoder_type: 3drae
+  x_encoder_output_dim: 768
+
+model:
+  query_model_name: meta-llama/Llama-3.2-1B
+  predictor_llama_layers: 8
+  max_query_tokens: 256
+  y_encoder_name: google/embeddinggemma-300m
+  max_target_tokens: 256
+  shared_embed_dim: 1536
+  y_encoder_lr_multiplier: 0.05
+  hf_cache_dir: ${VJEPA_ROOT}/ckpts
+
+data:
+  train_manifests:
+    - ${RAE_ROOT}/experiments/objptr_v1/data/train_f8.jsonl
+  val_manifests:
+    - ${RAE_ROOT}/experiments/objptr_v1/data/holdout_f8.jsonl   # shuffled, all rows have negatives
+  mask_key: answer_key   # InfoNCE: equal answer_key pairs are masked
+  short_answers: true    # the short form of each answer and its wrong answers (jepa3d/answer.py)
+  num_negatives: 3       # wrong answers per row in training (4-way choice); validation scores all
+  image_size: [224, 308]    # (H, W), multiple of 14, ScanNet aspect, as 3DRAE's ScanNet examples
+  num_workers: 8
+  val_num_workers: 2
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2
+
+train:
+  seed: 42
+  device: cuda
+  precision: bf16
+  output_dir: ${RAE_ROOT}/experiments/dinotxt_ans_v1/ckpt
+
+  batch_size: 32
+  gradient_accumulation_steps: 4
+  # effective batch = 32 * 4 * 3 GPUs = 384. max_steps counts per-rank
+  # micro-batches: 6870 * 32 * 3 = 660k samples = about 1 epoch of train_f8.jsonl
+  # (658,518 rows)
+  # = 1717 optimizer updates.
+  max_steps: 6870
+  hard_weight: 1.0
+  answer_weight: 1.0    # the answer token's two terms against the sentence's two terms
+
+  clip_grad_norm: 1.0
+  log_every: 50
+  save_every: 0      # final.pt only (~14 GB)
+  val_every: 500
+  val_max_batches: 60   # 1920 holdout rows
+  val_batch_size: 32
+
+  learning_rate: 1.0e-4
+  min_lr: 1.0e-5
+  warmup_steps: 200   # optimizer updates
+  weight_decay: 0.01
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  adam_eps: 1.0e-8
+  scheduler: cosine
+  temperature: 0.07
+
+mlflow:
+  enabled: true
+  env_file: ${VJEPA_ROOT}/.env/mlflow.env
+  tracking_uri: "file:///glob/g01-cache/pf/Yushuo/mlruns"
+  experiment_name: vljepa_sft_from_ckpt
+  run_name: dinotxt_ans_v1
+  log_params: true
+  tags:
+    project: vljepa-3drae
+    variant: dinotxt-patches-704
+    data: vsi590k-spar-f8-hardneg-ground-visible

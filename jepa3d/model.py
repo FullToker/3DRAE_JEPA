@@ -67,6 +67,8 @@ Config (YAML) layout matches fusion_gv's, with
     ground:  enabled, layer, hidden
     scene_negatives: enabled, rows
     answer_token: enabled
+    seg:     enabled, hidden, layers, heads, embed (jepa3d/seg.py; rows of referring expressions go
+             through forward(mode="seg"))
 """
 
 from functools import partial
@@ -82,6 +84,7 @@ from fusion_gv.gvjepa_trainer import build_model_from_config as _build_fusion_gv
 from jepa3d.balance import KINDS
 from jepa3d.ground import GroundHead
 from jepa3d.pointer import ObjectPointers, label_cells
+from jepa3d.seg import SegHead
 from jepa3d.slots import ObjectTokens, SlotEncoder
 from jepa3d.x_encoder import ThreeDRAEXEncoder, encode_patches, unpack_cams, view_counts
 
@@ -89,7 +92,7 @@ from jepa3d.x_encoder import ThreeDRAEXEncoder, encode_patches, unpack_cams, vie
 class ThreeDRAEJEPA(FusionGVJEPA):
     def __init__(self, config, rae_cfg: dict | None = None, slot_cfg: dict | None = None,
                  numeric_cfg: dict | None = None, ground_cfg: dict | None = None, name_cfg: dict | None = None,
-                 scene_cfg: dict | None = None, answer_cfg: dict | None = None):
+                 scene_cfg: dict | None = None, answer_cfg: dict | None = None, seg_cfg: dict | None = None):
         rae_cfg = rae_cfg or {}
         if rae_cfg.get("encoder", "3drae") == "dinotxt":   # baseline without 3DRAE (jepa3d/x_encoder_dinotxt.py)
             from jepa3d.x_encoder_dinotxt import DinoTxtXEncoder
@@ -189,6 +192,27 @@ class ThreeDRAEJEPA(FusionGVJEPA):
             # placeholders' hook appends first, and the answer token must be taken off first
             self.predictor.register_forward_pre_hook(self._append_answer, with_kwargs=True)
             self.predictor.register_forward_hook(self._remove_answer, with_kwargs=True, prepend=True)
+
+        self.seg_head = None
+        if (seg_cfg or {}).get("enabled"):   # jepa3d/seg.py
+            if rae_cfg.get("encoder") != "dinotxt":
+                raise ValueError("seg needs rae.encoder: dinotxt (the predictor's output laid out by cell)")
+            self.seg_head = SegHead(self.pred_proj.in_features, seg_cfg.get("hidden", 512), seg_cfg.get("layers", 2),
+                                    seg_cfg.get("heads", 8), seg_cfg.get("embed", 256))
+
+    def segment(self, images, cams, queries) -> torch.Tensor:
+        """Referring expressions -> logits (B, V, h, w) over the cells of every view (jepa3d/seg.py).
+        One predictor pass without object placeholders; the answer token, if any, is not read."""
+        self._begin(images, cams, queries, None)
+        try:
+            x_vis, pooled, _ = self._run_predictor(images, cams, queries)
+            self._answer_hidden = None
+            last = self.x_encoder.last
+            V, (h, w) = last["valid"].shape[1], last["grid"]
+            valid = last["valid"][:, :, None].expand(-1, -1, h * w).flatten(1)
+            return self.seg_head(pooled, x_vis[:, :V * h * w], valid).unflatten(1, (V, h, w))
+        finally:
+            self._pending = None
 
     def _append_answer(self, _module, args, kwargs):
         """Forward pre-hook on the predictor: x (B, S + L, h) gets the answer token appended."""
@@ -414,6 +438,8 @@ class ThreeDRAEJEPA(FusionGVJEPA):
         return torch.cat(parts)[inverse]
 
     def forward(self, images, cams, queries, targets=None, mode: str = "infonce", slots=None, ground=None):
+        if mode == "seg":
+            return {"seg_logits": self.segment(images, cams, queries)}
         self._begin(images, cams, queries, slots)
         try:
             out = super().forward(images, cams, queries, targets, mode)
@@ -500,6 +526,6 @@ def build_model_from_config(cfg: dict) -> ThreeDRAEJEPA:
     factory = partial(ThreeDRAEJEPA, rae_cfg=cfg.get("rae"), slot_cfg=cfg.get("slots"),
                       numeric_cfg=cfg.get("numeric_head"), ground_cfg=cfg.get("ground"),
                       name_cfg=cfg.get("name_target"), scene_cfg=cfg.get("scene_negatives"),
-                      answer_cfg=cfg.get("answer_token"))
+                      answer_cfg=cfg.get("answer_token"), seg_cfg=cfg.get("seg"))
     with mock.patch.object(gvjepa, "FusionGVJEPA", factory):
         return _build_fusion_gv_model(cfg)
