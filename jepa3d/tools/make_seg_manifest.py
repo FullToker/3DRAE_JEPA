@@ -7,7 +7,8 @@ needs each view's camera and takes the whole 1296 x 968 image (the old boxes are
 crop and the rows carry no camera). The source files are only read.
 
 Per expression one row of up to --max-views views:
-    the views that show the object (EmbodiedScan's visible_instance_ids), evenly spread;
+    the views that show the object (EmbodiedScan's visible_instance_ids; the old converter compared
+    them with the bbox id, which is one off: it chose views for the neighbouring object), evenly spread;
     if there are fewer, other views of the scan fill the row (their box is null), so a row has the
     same number of views as a question row and the model must also find the right view;
     views are kept in the scan's order.
@@ -103,10 +104,13 @@ def main() -> None:
             tally["no scan"] += 1
             continue
         target = int(entry["target_id"])
-        instance = next((i for i in scan["instances"] if i["bbox_id"] == target), None)
-        if instance is None:
+        # visible_instance_ids are positions in the scan's instance list, not bbox ids (checked on 40 scans:
+        # read as positions 62% of the listed objects have their centre in the image, as bbox ids 36%)
+        position = next((n for n, i in enumerate(scan["instances"]) if i["bbox_id"] == target), None)
+        if position is None:
             tally["no box"] += 1
             continue
+        instance = scan["instances"][position]
         # the box is in the axis-aligned frame, the camera poses in the scan's original frame
         points = corners(instance["bbox_3d"])
         unalign = np.linalg.inv(np.asarray(scan["axis_align_matrix"], dtype=np.float64))
@@ -116,7 +120,7 @@ def main() -> None:
 
         shown, other = [], []
         for index, view in enumerate(scan["images"]):
-            if target in view.get("visible_instance_ids", []):
+            if position in view.get("visible_instance_ids", []):
                 box = project(points, np.asarray(view["cam2global"], dtype=np.float64), K, size)
                 (shown if box is not None else other).append((index, view, box))
             else:
