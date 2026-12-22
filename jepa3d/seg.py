@@ -177,7 +177,10 @@ def build_seg_loader(manifests, cfg: dict, batch_size: int, train: bool = True, 
     dcfg = cfg["data"]
     datasets = [SegDataset(p, dcfg.get("max_views")) for p in manifests]
     ds = datasets[0] if len(datasets) == 1 else ConcatDataset(datasets)
-    if limit:
+    if not train:   # the manifest is ordered by scene: a fixed mix, so that the first rows are not one scene's
+        order = torch.randperm(len(ds), generator=torch.Generator().manual_seed(0)).tolist()
+        ds = Subset(ds, order[:limit] if limit else order)
+    elif limit:
         ds = Subset(ds, range(min(limit, len(ds))))
     workers = dcfg.get("seg_num_workers", 4) if train else dcfg.get("val_num_workers", 2)
     kwargs = {"batch_size": batch_size, "shuffle": train, "drop_last": train, "num_workers": workers,
