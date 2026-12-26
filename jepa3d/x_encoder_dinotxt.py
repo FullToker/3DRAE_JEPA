@@ -48,13 +48,18 @@ class DinoTxtXEncoder(nn.Module):
         self.tuned, self._kept = None, None
         if tune_blocks:
             tower = self.teacher.visual_model
-            if getattr(tower.backbone, "chunked_blocks", False) or tower.patch_token_layer != 1:
-                raise ValueError("tune_blocks needs a backbone with plain blocks and patch tokens from its last layer")
-            self.tuned = nn.ModuleDict({"blocks": copy.deepcopy(tower.backbone.blocks[-tune_blocks:]),
-                                        "norm": copy.deepcopy(tower.backbone.norm), "head": copy.deepcopy(tower.head)})
+            if tower.patch_token_layer != 1:
+                raise ValueError("tune_blocks needs the patch tokens to come from the backbone's last layer")
+            vit = getattr(tower.backbone, "model", tower.backbone)   # DINOv2Wrapper holds the ViT in .model
+            blocks = list(vit.blocks)
+            if getattr(vit, "chunked_blocks", False):   # chunks are padded with nn.Identity in front
+                blocks = [b for chunk in vit.blocks for b in chunk if not isinstance(b, nn.Identity)]
+            last = blocks[-tune_blocks:]
+            self.tuned = nn.ModuleDict({"blocks": nn.ModuleList(copy.deepcopy(b) for b in last),
+                                        "norm": copy.deepcopy(vit.norm), "head": copy.deepcopy(tower.head)})
             self.tuned.requires_grad_(True)
             # the frozen tower's tokens on their way into the first copied block
-            tower.backbone.blocks[-tune_blocks].register_forward_pre_hook(self._keep)
+            last[0].register_forward_pre_hook(self._keep)
         self.dim, self.pool, self.max_views = dim, pool, max_views
         with torch.no_grad():
             _, patches = self.teacher.get_visual_class_and_patch_tokens(torch.zeros(1, 3, 2 * PATCH, 2 * PATCH))
