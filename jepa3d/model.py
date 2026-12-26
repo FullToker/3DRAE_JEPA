@@ -94,7 +94,8 @@ class ThreeDRAEJEPA(FusionGVJEPA):
         if rae_cfg.get("encoder", "3drae") == "dinotxt":   # baseline without 3DRAE (jepa3d/x_encoder_dinotxt.py)
             from jepa3d.x_encoder_dinotxt import DinoTxtXEncoder
             x_encoder = DinoTxtXEncoder(dim=config.fusion.x_encoder_output_dim, pool=rae_cfg.get("pool", 2),
-                                        max_views=rae_cfg.get("max_views", 32))
+                                        max_views=rae_cfg.get("max_views", 32),
+                                        tune_blocks=rae_cfg.get("tune_blocks", 0))
         else:
             x_encoder = ThreeDRAEXEncoder(
                 feature_config=rae_cfg.get("feature_config", "configs/models/dino2_feature.yaml"),
@@ -398,6 +399,22 @@ class ThreeDRAEJEPA(FusionGVJEPA):
             return {"loss": zero, "regression": zero, "acc": zero.detach(), "error_m": zero.detach()}
         device = self._token_outputs.device
         return self.object_tokens.loss(self._token_outputs, slots["pos"][:, 0].to(device), slots["scale"].to(device))
+
+    def parameter_groups(self, lr: float, weight_decay: float):
+        """As FusionGVJEPA, with the X-encoder's trained copy (x_encoder.tuned.*, rae.tune_blocks) at the
+        Y-encoder's slow learning rate."""
+        groups = super().parameter_groups(lr, weight_decay)
+        slow = {id(p) for n, p in self.named_parameters() if n.startswith("x_encoder.tuned.") and p.requires_grad}
+        if not slow:
+            return groups
+        out = []
+        for group in groups:
+            rest = [p for p in group["params"] if id(p) not in slow]
+            if rest:
+                out.append({**group, "params": rest})
+        out.append({"params": [p for p in self.parameters() if id(p) in slow],
+                    "lr": lr * self.config.y_encoder_lr_multiplier, "weight_decay": weight_decay})
+        return out
 
     def encode_target(self, targets, device):
         """With the answer token the Y-encoder sees sentences and short answers together. Encoded in

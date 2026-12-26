@@ -14,11 +14,22 @@ Output :
         V view tokens as in ThreeDRAEXEncoder (mean feature + camera pose + view index).
         Tokens of padded views are a learned pad token.
 Trainable: the projections and embeddings. The dino.txt model is frozen.
+
+tune_blocks > 0 (rae.tune_blocks): a copy of the image tower's end is trained too -- its last
+`tune_blocks` backbone blocks, the backbone's final norm and dino.txt's own head (2 blocks + norm).
+The frozen tower still runs to the end: the scene tokens are built from the copy's features,
+`last["features"]` (what jepa3d.pointer matches with the names' text vectors) stays the frozen
+tower's, so the text alignment the placeholders start from is not moved. The copy is kept in
+evaluation mode (the head has drop path 0.3) and its parameters are named "tuned.*"
+(ThreeDRAEJEPA.parameter_groups gives them the Y-encoder's slow learning rate).
 """
+
+import copy
 
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from jepa3d.x_encoder import unpack_cams, view_counts
 
@@ -27,13 +38,23 @@ MEAN, STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
 
 
 class DinoTxtXEncoder(nn.Module):
-    def __init__(self, dim: int = 768, pool: int = 2, max_views: int = 32):
+    def __init__(self, dim: int = 768, pool: int = 2, max_views: int = 32, tune_blocks: int = 0):
         super().__init__()
         from jepa3d.tools.check_teacher_grounding import load_dinotxt
         self.teacher, self.tokenizer = load_dinotxt("cpu")
         self._text = {}   # name -> text vector (cpu), filled on demand
         self.last = None  # set by forward()
         self.teacher.requires_grad_(False)
+        self.tuned, self._kept = None, None
+        if tune_blocks:
+            tower = self.teacher.visual_model
+            if getattr(tower.backbone, "chunked_blocks", False) or tower.patch_token_layer != 1:
+                raise ValueError("tune_blocks needs a backbone with plain blocks and patch tokens from its last layer")
+            self.tuned = nn.ModuleDict({"blocks": copy.deepcopy(tower.backbone.blocks[-tune_blocks:]),
+                                        "norm": copy.deepcopy(tower.backbone.norm), "head": copy.deepcopy(tower.head)})
+            self.tuned.requires_grad_(True)
+            # the frozen tower's tokens on their way into the first copied block
+            tower.backbone.blocks[-tune_blocks].register_forward_pre_hook(self._keep)
         self.dim, self.pool, self.max_views = dim, pool, max_views
         with torch.no_grad():
             _, patches = self.teacher.get_visual_class_and_patch_tokens(torch.zeros(1, 3, 2 * PATCH, 2 * PATCH))
@@ -54,7 +75,12 @@ class DinoTxtXEncoder(nn.Module):
     def train(self, mode: bool = True):
         super().train(mode)
         self.teacher.eval()
+        if self.tuned is not None:
+            self.tuned.eval()   # no drop path: the same features in training and evaluation
         return self
+
+    def _keep(self, _module, args):
+        self._kept = args[0]
 
     @torch.no_grad()
     def text_vectors(self, names) -> torch.Tensor:
@@ -69,14 +95,28 @@ class DinoTxtXEncoder(nn.Module):
                 self._text[name] = vector
         return torch.stack([self._text[n] for n in names]).to(device)
 
-    @torch.no_grad()
-    def _features(self, images):
-        """(B, V, 3, H, W) -> (B, V, h, w, C) pooled text-aligned patch features."""
-        B, V, _, height, width = images.shape
-        _, patches = self.teacher.get_visual_class_and_patch_tokens((images.flatten(0, 1) - self.mean) / self.std)
+    def _pooled(self, patches, shape):
+        """Patch tokens (B * V, n, C) -> (B, V, h, w, C), averaged over pool x pool patches."""
+        B, V, _, height, width = shape
         grid = patches.float().unflatten(1, (height // PATCH, width // PATCH)).permute(0, 3, 1, 2)
         grid = F.avg_pool2d(grid, self.pool)
         return grid.permute(0, 2, 3, 1).unflatten(0, (B, V))
+
+    @torch.no_grad()
+    def _features(self, images):
+        """(B, V, 3, H, W) -> (B, V, h, w, C) pooled text-aligned patch features of the frozen tower."""
+        _, patches = self.teacher.get_visual_class_and_patch_tokens((images.flatten(0, 1) - self.mean) / self.std)
+        return self._pooled(patches, images.shape)
+
+    def _tuned_features(self, shape):
+        """The same features from the trained copy, continued from the tokens _features left in self._kept."""
+        x, self._kept = self._kept, None
+        for block in self.tuned["blocks"]:
+            # keeps one block's activations at a time: 4 blocks on 256 images would not fit beside the predictor
+            x = checkpoint(block, x, use_reentrant=False) if torch.is_grad_enabled() else block(x)
+        # backbone order [class, registers, patches], which is also the head's input order
+        tokens = self.tuned["head"](self.tuned["norm"](x))
+        return self._pooled(tokens[:, self.teacher.visual_model.num_register_tokens + 1:], shape)
 
     @torch.no_grad()
     def _rays(self, K, w2c, h, w):
@@ -107,6 +147,8 @@ class DinoTxtXEncoder(nn.Module):
         rays = self._rays(K, w2c, h, w)
         # for jepa3d.pointer: the frozen features, which views are real, the rays and the grid of this batch
         self.last = {"features": feats, "valid": valid, "rays": rays, "grid": (h, w)}
+        if self.tuned is not None:   # from here on the trained copy's features
+            feats = self._tuned_features(images.shape).flatten(2, 3)
         patches = self.feat_proj(feats) + self.ray_mlp(rays) + index[None, :, None]
         patches = torch.where(valid[..., None, None], patches, self.pad_token.to(patches.dtype))
         patches = patches.flatten(1, 2) + self.token_type_embed.weight[0]
