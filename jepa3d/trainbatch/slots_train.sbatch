@@ -57,6 +57,8 @@ NAME=${NAME:-slots_v1}   # slots_v1 | slots_v2 (give sbatch --output and --error
 #       sbatch --job-name=objptr_ans_v1_fy --output=<logs>/%x_%j.out --error=<logs>/%x_%j.err \
 #           --export=ALL,NAME=objptr_ans_v1,RUN=objptr_ans_v1_fy,FREEZE_Y=1,DATA=experiments/objptr_v1/data,EVAL_DATA=experiments/scneg_v1/data,CODE=<worktree> \
 #           jepa3d/trainbatch/slots_train.sbatch
+#   PRED_INIT=llama | random: the predictor's layers do not take the open-vljepa weights (train.py
+#       --predictor-init): Llama's language-model weights, or random weights; overfit and train mode
 RUN=${RUN:-$NAME}
 EXP="$ROOT/experiments/$RUN"
 CONFIG="jepa3d/configs/$NAME.yaml"
@@ -118,7 +120,7 @@ case "$MODE" in
 overfit)
     $SIF accelerate launch --num_processes 1 jepa3d/train.py --config "$CONFIG" \
         --overfit --overfit-steps "$OVERFIT_STEPS" --output-dir "$EXP/ckpt_overfit" \
-        ${TRAIN_MANIFEST:+--train-manifest "$TRAIN_MANIFEST"} ${FREEZE_Y:+--freeze-target}
+        ${TRAIN_MANIFEST:+--train-manifest "$TRAIN_MANIFEST"} ${FREEZE_Y:+--freeze-target} ${PRED_INIT:+--predictor-init "$PRED_INIT"}
     run_eval "$EXP/ckpt_overfit/final.pt" "$EXP/results/eval_overfit_plumbing.json" --limit 64
     rm "$EXP/ckpt_overfit/final.pt"
     tail -n 3 "$EXP/ckpt_overfit/train_log.jsonl" "$EXP/ckpt_overfit/hardneg_log.jsonl"
@@ -127,7 +129,7 @@ train)
     echo "[train] start $(date)"
     $SIF accelerate launch --multi_gpu --num_processes "$NUM_GPUS" jepa3d/train.py --config "$CONFIG" \
         --output-dir "$EXP/ckpt" --run-name "$RUN" ${SEED:+--seed "$SEED"} \
-        ${TRAIN_MANIFEST:+--train-manifest "$TRAIN_MANIFEST"} ${FREEZE_Y:+--freeze-target}
+        ${TRAIN_MANIFEST:+--train-manifest "$TRAIN_MANIFEST"} ${FREEZE_Y:+--freeze-target} ${PRED_INIT:+--predictor-init "$PRED_INIT"}
     echo "[train] done $(date)"
     run_eval "$EXP/ckpt/final.pt" "$EXP/results/eval_final.json"
     if [ -n "${DELEX_EVAL:-}" ]; then

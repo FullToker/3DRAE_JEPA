@@ -53,6 +53,24 @@ def load_config(path: str) -> dict:
         return expand_paths(yaml.safe_load(f))
 
 
+def reset_predictor(own, random_weights: bool) -> None:
+    """own: [(module, its state before the warm start)] for the predictor's layers, its final norm and
+    pred_proj. Puts those states back (Llama's language-model weights; pred_proj as built, random).
+    random_weights: the layers and the norm are drawn anew instead (linear weights N(0, 0.02) as in
+    Llama's own initialisation, norm weights 1); the frozen token embedding is not touched."""
+    for module, state in own:
+        module.load_state_dict(state)
+    if random_weights:
+        for module, _ in own[:2]:
+            for part in module.modules():
+                if isinstance(part, torch.nn.Linear):
+                    torch.nn.init.normal_(part.weight, std=0.02)
+                    if part.bias is not None:
+                        torch.nn.init.zeros_(part.bias)
+                elif not list(part.children()) and getattr(part, "weight", None) is not None and part.weight.dim() == 1:
+                    torch.nn.init.ones_(part.weight)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", required=True)
@@ -66,6 +84,9 @@ def main() -> None:
     parser.add_argument("--run-name", help="replaces mlflow.run_name")
     parser.add_argument("--freeze-target", action="store_true",
                         help="no updates of the Y-encoder and y_proj (ThreeDRAEJEPA.freeze_target)")
+    parser.add_argument("--predictor-init", choices=["vljepa", "llama", "random"], default="vljepa",
+                        help="where the predictor's layers start: the open-vljepa checkpoint (default), "
+                             "Llama's language-model weights without that warm start, or random weights")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -90,7 +111,15 @@ def main() -> None:
     model = build_model_from_config(cfg)
     if cfg.get("init_vljepa_ckpt"):
         from fusion_gv.load_vljepa_init import load_predictor_and_y_encoder_from_vljepa
+        own = None
+        if args.predictor_init != "vljepa":   # the Y-encoder and y_proj still take the checkpoint's weights
+            own = [(m, {k: v.clone() for k, v in m.state_dict().items()})
+                   for m in (model.predictor.layers, model.predictor.norm, model.pred_proj)]
         load_predictor_and_y_encoder_from_vljepa(model, cfg["init_vljepa_ckpt"], load_vis_proj=False)
+        if own is not None:
+            reset_predictor(own, random_weights=args.predictor_init == "random")
+            print(f"[predictor-init] {args.predictor_init}: predictor layers, norm and pred_proj do not take "
+                  "the open-vljepa weights")
     if args.freeze_target:   # after the warm start: the loaded target side is the one that is kept
         model.freeze_target()
 
